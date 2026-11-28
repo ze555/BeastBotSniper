@@ -190,7 +190,7 @@ function entryReadiness(){
 function entryBlocked(){return !entryReadiness().canOpenTrade;}
 /** Storage-only snapshot. This does not inspect or alter trading decisions. */
 export function engineStateSnapshot(){
-  return {schemaVersion:1,revision:ADAPTIVE_STRATEGY_ID,savedAt:new Date().toISOString(),
+  return {schemaVersion:1,revision:ADAPTIVE_STRATEGY_ID,storagePolicy:"trade-ledger-only-v1",savedAt:new Date().toISOString(),
     active,virtualBalance,initialVirtualBalance,balance:virtualBalance,
     runId,runStartedAt,runRevision,runBuildId,archiveOnUpdate,rolloverPending,replayStartId,eventStartId,runTotals:{...runTotals},
     maxOpenTrades,scanBatchSize,feeRate,slippageRate,liveWebsocketEnabled,
@@ -364,6 +364,11 @@ export async function initializePaperRun(saved:any){
   }
   // Explicit one-time migration of the pre-run PAPER ledger; future builds
   // rotate only when selected. Restarting the same build never rotates.
+  // This one-time storage-only upgrade must not reset an existing account or its
+  // cooldowns on deploy. Preserve explicit pending resets and future update policy.
+  if(runId&&!rolloverPending&&saved.storagePolicy!=="trade-ledger-only-v1"&&saved.revision===ADAPTIVE_STRATEGY_ID){
+    runBuildId=buildId;persistEngineSnapshot();return;
+  }
   if(!runId||(archiveOnUpdate&&runBuildId!==buildId))rolloverPending=true;
   if(!archiveOnUpdate&&!rolloverPending){runBuildId=buildId;persistEngineSnapshot();}
   if(rolloverPending){persistEngineSnapshot();await completePaperRollover();}

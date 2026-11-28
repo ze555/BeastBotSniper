@@ -4,14 +4,14 @@ import path from "path";
 import axios from "axios";
 import { startEngine, getCandidateAudit, getStats, getTrades, getLogs, setActive, isActive, getClosedTrades, updateConfig, resetAccountState,restoreEngineState,persistEngineSnapshot,initializePaperRun,requestNewPaperRun,paperRolloverBusy } from "./src/lib/apexPredator.js";
 import {initializePersistence,restoreSnapshot,flushPersistence,historicalEvents,persistenceStatus,
-  replayEvents,replayCoverage,listPaperRuns,getPaperRun,replayRecordedTradeExits,type ReplayKind} from "./src/lib/durableStore.js";
+  replayEvents,replayCoverage,listPaperRuns,getPaperRun,replayRecordedTradeExits,pruneResearchArchiveBatch,type ReplayKind} from "./src/lib/durableStore.js";
 import { isValidStrongFlowTradingSchedule } from "./src/lib/strongFlowStrategy.js";
 import { 
   getTradingDecisionsData, 
   getRejectedSignalsData, 
   getTradeJourneysData, getInstitutionalEvidenceData,
   getPerformanceSummaryData, 
-  getFullExportBundle,restoreResearchCaches,researchStorageInfo
+  getFullExportBundle,restoreResearchCaches,researchStorageInfo,pruneResearchFiles
 } from "./src/lib/researchLogger.js";
 
 async function startServer() {
@@ -35,6 +35,15 @@ async function startServer() {
   }
   // Pure storage lifecycle: no change to signal, entry, exit, fees, or risk rules.
   startEngine();
+  if(durable){
+    pruneResearchFiles();
+    // Low-priority bounded maintenance, not awaited by live trading or HTTP startup.
+    const prune=async()=>{
+      try{if(await pruneResearchArchiveBatch()>0)setTimeout(()=>void prune(),100).unref();}
+      catch(e:any){console.warn("[PERSISTENCE] Research cleanup stopped:",e?.message);}
+    };
+    setTimeout(()=>void prune(),1000).unref();
+  }
   process.once("SIGTERM",()=>{
     persistEngineSnapshot();
     void flushPersistence().then(()=>process.exit(0)).catch(err=>{
@@ -129,7 +138,7 @@ async function startServer() {
   });
   app.get("/api/persistence/status", (_req,res)=>res.json({
     ...persistenceStatus(),research:researchStorageInfo(),
-    note:"SQLite append-only archive plus on-volume JSONL. Export is memory-limited; use paged archive for complete history."
+    note:"Trade ledger retained; high-volume replay recording disabled. Research caches are bounded in memory."
   }));
   // Replay archive is strictly read-only. Cursor order is DB ingestion order,
   // while sourceMs and observedMs remain distinct to prevent lookahead bias.
@@ -140,7 +149,7 @@ async function startServer() {
   });
   app.get("/api/research/replay/coverage",async(_req,res)=>{
     try{res.json({...await replayCoverage(),
-      description:"Observed live inputs only. No synthetic missing ticks, book history, or funding; historical exactness depends on recorded fields."});}
+      description:"Trade lifecycle only. Historical research paths are being removed; exact tick replay is no longer available."});}
     catch(e:any){res.status(500).json({error:String(e?.message||e)});}
   });
   app.get("/api/research/replay",async(req,res)=>{

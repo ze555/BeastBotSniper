@@ -105,6 +105,12 @@ export function restoreResearchCaches(){
   if(researchRunId!==null)updateSummaries(null);
   return counts;
 }
+/** Only discard standalone replay/research journals, not the completed trade journal. */
+export function pruneResearchFiles(){
+  for(const file of [REJECTED_SIGNALS_FILE,TRADE_JOURNEYS_FILE,INSTITUTIONAL_EVIDENCE_FILE]){
+    try{fs.unlinkSync(file);}catch(e:any){if(e?.code!=="ENOENT")console.warn("[RESEARCH] Cleanup skipped:",file,e?.message);}
+  }
+}
 export function researchStorageInfo(){
   return {directory:RESEARCH_DIR,files:[
     TRADING_DECISIONS_FILE,REJECTED_SIGNALS_FILE,TRADE_JOURNEYS_FILE,
@@ -132,6 +138,8 @@ let cachedSummary: any = null;
 function appendJsonlSafe(filePath: string, obj: any) {
    try {
       if(researchRunId!==null)obj.paperRunId=researchRunId;
+      // Live dashboard caches still update; only completed-trade records and summaries go to disk.
+      if(filePath!==TRADING_DECISIONS_FILE&&filePath!==DAILY_SUMMARY_FILE)return;
       const line = JSON.stringify(obj) + "\n";
       // Append-only SQLite history survives deployment and is queryable by version.
       persistEvent(path.basename(filePath,".jsonl"),obj,
@@ -151,6 +159,7 @@ function appendJsonlSafe(filePath: string, obj: any) {
 }
 
 function rewriteJsonlSafe(filePath: string, items: any[]) {
+   if(filePath!==TRADING_DECISIONS_FILE&&filePath!==DAILY_SUMMARY_FILE)return;
    try {
       const content = items.map(item => JSON.stringify(item)).join("\n") + "\n";
       fs.writeFile(filePath, content, "utf8", (err) => {

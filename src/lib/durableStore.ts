@@ -95,7 +95,7 @@ export function persistSnapshot(data:any):void{
   });
 }
 export function persistEvent(type:string,event:any,revision="unknown"):void{
-  if(!database || !/^[a-z_]{3,45}$/.test(type))return;
+  if(!database || !["trading_decisions","daily_summary"].includes(type))return;
   const at=typeof event?.timestamp==="string"?event.timestamp:new Date().toISOString();
   const payload=JSON.stringify(event);
   enqueue(()=>sqlRun("INSERT INTO events(type,at,revision,payload) VALUES(?,?,?,?)",[type,at,revision,payload]));
@@ -142,7 +142,8 @@ export interface ReplayEventInput{
   revision:string;data:unknown;
 }
 export function persistReplayEvent(kind:ReplayKind,input:ReplayEventInput):void{
-  if(!database)return;
+  // Keep the complete trade ledger (including old-run trade API); never record research ticks.
+  if(!database || (kind!=="paper_trade_open"&&kind!=="paper_trade_close"))return;
   if(!supportedReplayKinds.has(kind))throw new Error("Unknown replay kind");
   if(!input.symbol||!input.revision)throw new Error("Replay event must identify symbol/revision");
   const observedMs=Number.isFinite(input.observedMs)?input.observedMs!:Date.now();
@@ -193,8 +194,27 @@ export async function replayCoverage(){
     "SELECT kind,COUNT(*) AS total,MIN(observed_ms) AS firstMs,MAX(observed_ms) AS lastMs FROM replay_events GROUP BY kind ORDER BY kind");
   const stats=await sqlGet<{total:number;firstMs:number;lastMs:number}>(
     "SELECT COUNT(*) AS total,MIN(observed_ms) AS firstMs,MAX(observed_ms) AS lastMs FROM replay_events");
-  return {enabled:true,total:stats?.total||0,firstMs:stats?.firstMs||null,
+  return {enabled:true,recording:"trade_lifecycle_only",total:stats?.total||0,firstMs:stats?.firstMs||null,
     lastMs:stats?.lastMs||null,counts};
+}
+
+/** Delete only research telemetry in bounded batches. Never touch state, paper_runs,
+ * trading_decisions or the trade-open/close ledger. Free SQLite pages are reused;
+ * do not VACUUM a nearly full volume (requires additional disk space).
+ */
+export async function pruneResearchArchiveBatch():Promise<number>{
+  if(!database)return 0;
+  let removed=0;
+  const work=writeQueue.then(async()=>{
+    await sqlRun("DELETE FROM replay_events WHERE id IN (SELECT id FROM replay_events WHERE kind NOT IN ('paper_trade_open','paper_trade_close') LIMIT 200)");
+    removed+=(await sqlGet<{n:number}>("SELECT changes() AS n"))?.n||0;
+    await sqlRun("DELETE FROM events WHERE id IN (SELECT id FROM events WHERE type IN ('trade_journeys','institutional_evidence','rejected_signals') LIMIT 200)");
+    removed+=(await sqlGet<{n:number}>("SELECT changes() AS n"))?.n||0;
+    if(removed)await sqlRun("PRAGMA wal_checkpoint(TRUNCATE)");
+  });
+  writeQueue=work.catch(()=>{});
+  await work;
+  return removed;
 }
 
 /** Commit archive and fresh state in one SQLite transaction, serialized with

@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import sqlite3 from "sqlite3";
 import {initializePersistence,restoreSnapshot,persistSnapshot,persistEvent,
   historicalEvents,flushPersistence,persistenceStatus,closePersistence,
-  persistReplayEvent,replayEvents,replayCoverage,REPLAY_SCHEMA_VERSION,rotatePaperRun,listPaperRuns,getPaperRun} from "./durableStore.js";
+  persistReplayEvent,replayEvents,replayCoverage,REPLAY_SCHEMA_VERSION,pruneResearchArchiveBatch,rotatePaperRun,listPaperRuns,getPaperRun} from "./durableStore.js";
 import {engineStateSnapshot,restoreEngineState,getStats,getTrades,getClosedTrades} from "./apexPredator.js";
 
 const root=fs.mkdtempSync(path.join(os.tmpdir(),"beast-persistence-test-"));
@@ -42,37 +43,39 @@ persistReplayEvent("price_quote",{symbol:"RESTORELONGUSDT",tradeId,revision:"V3"
 persistReplayEvent("paper_trade_close",{symbol:"RESTOREDONEUSDT",revision:"V3",
   data:{trade:finished,finalPnl:3.25}});
 await flushPersistence();
-const first=await replayEvents({symbol:"RESTORELONGUSDT",limit:2});
-assert.equal(first.events.length,2);
-assert.equal(first.events[0].kind,"signal_candidate");
+const first=await replayEvents({limit:10});
+assert.deepEqual(first.events.map(x=>x.kind),["paper_trade_open","paper_trade_close"]);
 assert.equal(first.events[0].schemaVersion,REPLAY_SCHEMA_VERSION);
-assert.equal(first.events[0].data.bars.length,85,"full 1m bars not truncated");
-assert.equal(first.hasMore,true);
-const second=await replayEvents({symbol:"RESTORELONGUSDT",afterId:first.nextCursor!,limit:10});
-assert.equal(second.events.length,3);
-assert.equal(second.events.at(-1)?.kind,"price_quote");
-assert.equal(second.hasMore,false);
-const byTrade=await replayEvents({tradeId});
-assert.deepEqual(byTrade.events.map(x=>x.kind),["paper_trade_open","price_quote"]);
-assert.equal((await replayCoverage()).total,6);
+assert.equal((await replayEvents({tradeId})).events.length,1);
+assert.equal((await replayCoverage()).total,2);
 let state=await restoreSnapshot();
 assert.equal(state?.balance,937.31);
 assert.equal(state?.activeTrades.length,1);
 assert.equal(state?.closedTrades[0].finalPnl,3.25);
 assert.equal((await historicalEvents("trading_decisions")).total,1);
-assert.equal((await historicalEvents("institutional_evidence")).events[0]?.data.flow,.27);
+assert.equal((await historicalEvents("institutional_evidence")).total,0);
 assert.equal(persistenceStatus().enabled,true);
 await closePersistence();
+// Simulate old research data using the legacy database schema.
+const legacy=new sqlite3.Database(path.join(root,"beast-paper.sqlite"));
+await new Promise<void>((resolve,reject)=>legacy.exec(
+  "INSERT INTO replay_events(kind,symbol,observed_ms,revision,schema_version,codec,payload) VALUES ('price_quote','OLDUSDT',1,'OLD',1,'json','{}');"+
+  "INSERT INTO events(type,at,revision,payload) VALUES ('trade_journeys','old','OLD','{}');",
+  e=>e?reject(e):resolve()));
+await new Promise<void>((resolve,reject)=>legacy.close(e=>e?reject(e):resolve()));
 // The same database MUST survive a full connection close and reopen.
 assert.equal(await initializePersistence(),true);
 state=await restoreSnapshot();
 assert.equal(state?.balance,937.31);
 assert.equal(state?.activeTrades[0]?.sl,97);
 assert.equal((await historicalEvents("trading_decisions")).total,1);
-const persisted=await replayEvents({kind:"entry_book_oi"});
-assert.equal(persisted.events[0]?.data.rawDepth.bids[0][0],"99.9");
-assert.equal(persisted.events[0]?.revision,"V3");
-assert.equal((await replayCoverage()).total,6);
+assert.equal((await replayCoverage()).total,3);
+assert.equal(await pruneResearchArchiveBatch(),2);
+assert.equal(await pruneResearchArchiveBatch(),0);
+assert.equal((await replayCoverage()).total,2);
+assert.equal((await historicalEvents("trade_journeys")).total,0);
+assert.equal((await historicalEvents("trading_decisions")).total,1);
+assert.equal((await restoreSnapshot())?.closedTrades[0].finalPnl,3.25);
 restoreEngineState(state);
 assert.equal(getStats().balance,937.31);
 assert.equal(getStats().liveWebsocketEnabled,false);
@@ -87,7 +90,7 @@ assert.equal((await listPaperRuns()).length,1);
 assert.equal((await getPaperRun("test-old"))?.closedTrades[0].finalPnl,3.25);
 assert.equal((await restoreSnapshot())?.runId,"test-new");
 assert.equal((await restoreSnapshot())?.closedTrades.length,0);
-assert.equal((await restoreSnapshot())?.replayStartId,6);
+assert.equal((await restoreSnapshot())?.replayStartId,2);
 assert.equal((await replayEvents({kind:"paper_trade_close",throughId:(await getPaperRun("test-old"))?.replayEndId})).events.length,1);
 await assert.rejects(()=>rotatePaperRun(old,{...fresh,balance:1}));
 assert.equal((await restoreSnapshot())?.balance,1000,"duplicate archive rolls back state");
@@ -98,4 +101,4 @@ assert.equal((await historicalEvents("trading_decisions")).total,1,"historical r
 await closePersistence();
 fs.rmSync(root,{recursive:true,force:true});
 delete process.env.BEAST_PERSIST_DIR;
-console.log("PASS: durable SQLite survives restart, restores PAPER positions/account/settings and paged immutable trading evidence; no trading strategy change");
+console.log("PASS: durable SQLite survives restart, restores PAPER positions/account/settings and trade lifecycle retained, research recording disabled and legacy research pruned");
