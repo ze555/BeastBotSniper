@@ -38,8 +38,9 @@ async function startServer() {
   if(durable){
     pruneResearchFiles();
     // Low-priority bounded maintenance, not awaited by live trading or HTTP startup.
+    let pruned=0;
     const prune=async()=>{
-      try{if(await pruneResearchArchiveBatch()>0)setTimeout(()=>void prune(),100).unref();}
+      try{const n=await pruneResearchArchiveBatch();pruned+=n;if(n>0)setTimeout(()=>void prune(),50).unref();else console.log("[PERSISTENCE] Replay cleanup complete; removed "+pruned+" research rows");}
       catch(e:any){console.warn("[PERSISTENCE] Research cleanup stopped:",e?.message);}
     };
     setTimeout(()=>void prune(),1000).unref();

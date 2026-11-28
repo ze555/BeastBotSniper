@@ -16,6 +16,21 @@ import {persistEvent} from "./durableStore.js";
 const SCHEMA_VERSION = "2.4.0";
 const BOT_VERSION = "BeastBot-Apex-v2.4";
 
+// Safe on a full volume: unlink ONLY disposable research files before any writes.
+const DISPOSABLE_RESEARCH_FILES=["rejected_signals.jsonl","trade_journeys.jsonl","institutional_evidence.jsonl"];
+function pruneResearchDirectory(dir:string){
+  let bytes=0;
+  for(const name of DISPOSABLE_RESEARCH_FILES){
+    const file=path.join(dir,name);
+    try{
+      const stat=fs.lstatSync(file);
+      if(!stat.isFile())continue;
+      fs.unlinkSync(file);bytes+=stat.size;
+    }catch(e:any){if(e?.code!=="ENOENT")console.warn("[RESEARCH] Cleanup skipped:",name,e?.message);}
+  }
+  if(bytes)console.log("[RESEARCH] Released "+bytes+" bytes of obsolete research files");
+  return bytes;
+}
 function getWritableResearchDir(): string {
    const defaultPath = path.resolve(process.env.BEAST_RESEARCH_DIR ||
       (process.env.BEAST_PERSIST_DIR?path.join(process.env.BEAST_PERSIST_DIR,"research"):
@@ -23,6 +38,13 @@ function getWritableResearchDir(): string {
    try {
       if (!fs.existsSync(defaultPath)) {
          fs.mkdirSync(defaultPath, { recursive: true });
+      }
+      if(process.env.BEAST_PERSIST_DIR){
+         pruneResearchDirectory(defaultPath);
+         // A full-volume probe itself prevented the maintenance code from running.
+         // SQLite remains the authoritative durable write/read check.
+         fs.accessSync(defaultPath,fs.constants.R_OK|fs.constants.W_OK);
+         return defaultPath;
       }
       const testFile = path.join(defaultPath, `.write_test_${Date.now()}`);
       fs.writeFileSync(testFile, "ok", "utf8");
@@ -107,9 +129,7 @@ export function restoreResearchCaches(){
 }
 /** Only discard standalone replay/research journals, not the completed trade journal. */
 export function pruneResearchFiles(){
-  for(const file of [REJECTED_SIGNALS_FILE,TRADE_JOURNEYS_FILE,INSTITUTIONAL_EVIDENCE_FILE]){
-    try{fs.unlinkSync(file);}catch(e:any){if(e?.code!=="ENOENT")console.warn("[RESEARCH] Cleanup skipped:",file,e?.message);}
-  }
+  if(process.env.BEAST_PERSIST_DIR)pruneResearchDirectory(RESEARCH_DIR);
 }
 export function researchStorageInfo(){
   return {directory:RESEARCH_DIR,files:[

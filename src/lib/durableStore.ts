@@ -206,7 +206,7 @@ export async function pruneResearchArchiveBatch():Promise<number>{
   if(!database)return 0;
   let removed=0;
   const work=writeQueue.then(async()=>{
-    await sqlRun("DELETE FROM replay_events WHERE id IN (SELECT id FROM replay_events WHERE kind NOT IN ('paper_trade_open','paper_trade_close') LIMIT 200)");
+    await sqlRun("DELETE FROM replay_events WHERE id IN (SELECT id FROM replay_events WHERE kind IN ('signal_candidate','signal_followthrough','entry_book_oi','entry_decision_inputs','price_quote','closed_bars','market_flow_10s','liquidation','institutional_book','institutional_ratios','reversal_evaluation') LIMIT 200)");
     removed+=(await sqlGet<{n:number}>("SELECT changes() AS n"))?.n||0;
     await sqlRun("DELETE FROM events WHERE id IN (SELECT id FROM events WHERE type IN ('trade_journeys','institutional_evidence','rejected_signals') LIMIT 200)");
     removed+=(await sqlGet<{n:number}>("SELECT changes() AS n"))?.n||0;
