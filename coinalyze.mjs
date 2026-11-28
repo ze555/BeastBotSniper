@@ -8,7 +8,7 @@ export function buildCatalog(exchanges,markets){
  const local=new Map(),peers=new Map();for(const x of candidates){if(isBin(x)&&/^[A-Z0-9]+USDT$/.test(x.symbol_on_exchange))local.set(x.symbol_on_exchange,x);else{const label=names.get(x.exchange)||'';if(!/^(bybit|okx|bitget|gate(?:\.io)?)\b/i.test(label))continue;const list=peers.get(x.base_asset)||[];if(!list.some(v=>v.exchange===x.exchange))list.push(x);peers.set(x.base_asset,list);}}
  return {local,peers,names};
 }
-export function validOI(row,now){const t=Number(row?.update)*1000,v=Number(row?.value);return Number.isFinite(t)&&Number.isFinite(v)&&v>0&&t<=now+5000&&now-t<=5*MIN?{t,value:v}:null;}
+export function validOI(row,now){const raw=Number(row?.update),t=raw>1e12?raw:raw*1000,v=Number(row?.value);return Number.isFinite(t)&&Number.isFinite(v)&&v>0&&t<=now+5000&&now-t<=5*MIN?{t,value:v}:null;}
 export class Coinalyze{
  constructor(key,{fetcher=fetch,log=()=>{},saved={}}={}){this.key=key;this.fetcher=fetcher;this.log=log;this.calls=[];this.units=0;this.requests=0;this.lastHTTP=null;this.error=null;this.pauseUntil=Number(saved.pauseUntil)||0;this.updated=0;this.catalogAt=0;this.catalog={local:new Map(),peers:new Map(),names:new Map()};this.oi=new Map();this.cursor=0;this.peerCursor=0;this.busy=false;this.success=0;this.cross=new Map();this.lastSuccess=null;}
  budget(now){this.calls=this.calls.filter(x=>now-x.t<WINDOW);return this.calls.reduce((s,x)=>s+x.n,0);}

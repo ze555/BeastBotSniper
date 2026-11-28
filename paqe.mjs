@@ -93,7 +93,7 @@ export class Paper {
   const hist=[...old,b].slice(-5);this.history.set(symbol,hist);
   const pending=this.pending.get(symbol);
   if(pending&&t>=pending.mature){
-   if(t===pending.mature)this.model.learn(pending,t,b.close);else this.counters.missing++;
+   if(t-pending.mature<=MINUTE)this.model.learn(pending,pending.mature,b.close);else this.counters.missing++;
    this.pending.delete(symbol);
   }
   const x=feature(hist);if(!x)return;
