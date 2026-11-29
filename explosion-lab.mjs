@@ -468,7 +468,24 @@ export function selfTest() {
   assert.equal(lab.counters.opened, 0);
   assert.equal(lab.open.size, 0);
 
-  console.log('EXPLOSION-LAB self-test PASS: window integrity, magnitude preserved, baseline-sized stop, costed labels, runner trail, short symmetry, conservative intrabar, multiplicity deflation, gate holds');
+  // The dashboard is served as a literal, so a typo in an element id fails
+  // silently in the browser. Check every id the page script reaches for.
+  for (const id of ['sub', 'tiles', 'rows', 'trades', 'gate']) {
+    assert(DASHBOARD.includes(`id="${id}"`), `dashboard is missing #${id}`);
+    assert(DASHBOARD.includes(`getElementById('${id}')`), `dashboard never uses #${id}`);
+  }
+  assert(DASHBOARD.includes("fetch('/api'"), 'dashboard must read /api');
+  assert(DASHBOARD.trimStart().startsWith('<!DOCTYPE html>'));
+  // Every field the page reads must exist in a real snapshot.
+  const shape = new Lab().stats();
+  for (const key of ['engine', 'mode', 'design', 'counters', 'balance', 'open', 'buckets', 'eligibleBuckets', 'recent']) {
+    assert(key in shape, `snapshot is missing ${key}`);
+  }
+  for (const key of ['minSamples', 'minBlocks', 'maxHoldMinutes', 'stopR', 'trailActivateR', 'trailGivebackR', 'costRoundTrip']) {
+    assert(key in shape.design, `design is missing ${key}`);
+  }
+
+  console.log('EXPLOSION-LAB self-test PASS: window integrity, magnitude preserved, baseline-sized stop, costed labels, runner trail, short symmetry, conservative intrabar, multiplicity deflation, gate holds, dashboard wiring');
 }
 
 // ---------------------------------------------------------------------------
@@ -520,25 +537,123 @@ export function replay(window = WINDOW) {
 }
 
 // ---------------------------------------------------------------------------
+export const DASHBOARD = `<!DOCTYPE html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Explosion Lab</title>
+<style>
+:root{--bg:#0b0e13;--card:#141922;--line:#222a37;--ink:#e7ecf3;--dim:#8b97a8;
+--ok:#3fb950;--warn:#d29922;--bad:#f85149;--acc:#58a6ff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);
+font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding:14px}
+h1{font-size:17px;margin:0 0 2px}
+.sub{color:var(--dim);font-size:12px;margin-bottom:14px}
+.pill{display:inline-block;padding:2px 9px;border-radius:999px;font-size:11px;
+font-weight:600;letter-spacing:.3px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:9px;margin-bottom:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:11px;padding:11px 13px}
+.k{color:var(--dim);font-size:11px;margin-bottom:3px}
+.v{font-size:21px;font-weight:650;font-variant-numeric:tabular-nums}
+h2{font-size:13px;color:var(--dim);margin:18px 0 8px;font-weight:600}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:7px 8px;text-align:right;border-bottom:1px solid var(--line);
+font-variant-numeric:tabular-nums;white-space:nowrap}
+th{color:var(--dim);font-weight:600;font-size:11px}
+td.b{text-align:left;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px}
+.bar{height:5px;background:#1d2531;border-radius:3px;overflow:hidden;margin-top:5px}
+.bar>i{display:block;height:100%;background:var(--acc)}
+.note{background:var(--card);border:1px solid var(--line);border-left:3px solid var(--warn);
+border-radius:9px;padding:10px 13px;color:var(--dim);font-size:12.5px;margin-top:16px}
+.wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
+</style></head><body>
+<h1>Explosion Lab</h1>
+<div class="sub" id="sub">...</div>
+<div class="grid" id="tiles"></div>
+<h2>الصناديق — عيّنة / بلوكات</h2>
+<div class="wrap"><table><thead><tr>
+<th class="b">الصندوق</th><th>عيّنات</th><th>بلوكات</th><th>متوسط R</th><th>الحد الأدنى</th><th>عامل ربح</th>
+</tr></thead><tbody id="rows"></tbody></table></div>
+<div id="trades"></div>
+<div class="note" id="gate"></div>
+<script>
+const f=(x,d=2)=>x===null||x===undefined?'—':(typeof x==='number'?x.toFixed(d):x);
+function paint(s){
+  const m=s.market||{}, c=s.counters||{}, d=s.design||{};
+  const fresh=m.feedFresh;
+  document.getElementById('sub').innerHTML=
+    '<span class="pill" style="background:'+(fresh?'#16301d':'#3a1d1d')+';color:'+(fresh?'var(--ok)':'var(--bad)')+'">'
+    +(fresh?'الفيد حيّ':'الفيد متوقف')+'</span> &nbsp;'
+    +(s.engine||'')+' · '+(s.mode||'')+' · '+(m.symbols||0)+' رمز · '
+    +(m.sockets||0)+' سوكت · أخطاء '+(m.errors||0)
+    +'<br>آخر رسالة: '+(m.lastMessageAt||'—');
+  const tiles=[
+    ['إشارات',c.signals],['لِيبلات',c.labels],['انتظار البوابة',c.wait],
+    ['warmup',c.warmup],['صفقات مفتوحة',s.open],['صفقات مغلقة',c.closed],
+    ['الرصيد',f(s.balance,2)],['صناديق مؤهلة',(s.eligibleBuckets||[]).length],
+  ];
+  document.getElementById('tiles').innerHTML=tiles.map(([k,v])=>
+    '<div class="card"><div class="k">'+k+'</div><div class="v">'+(v??0)+'</div></div>').join('');
+  const b=s.buckets||{}, need=d.minBlocks||8;
+  document.getElementById('rows').innerHTML=Object.keys(b).length?Object.entries(b).map(([k,v])=>{
+    const pct=Math.min(100,Math.round((v.blocks/need)*100));
+    const col=v.eligible?'var(--ok)':'var(--ink)';
+    return '<tr><td class="b" style="color:'+col+'">'+k
+      +'<div class="bar"><i style="width:'+pct+'%"></i></div></td>'
+      +'<td>'+v.samples+'</td><td>'+v.blocks+'/'+need+'</td><td>'+f(v.meanR,3)
+      +'</td><td>'+f(v.lower,3)+'</td><td>'+f(v.profitFactor,2)+'</td></tr>';
+  }).join(''):'<tr><td colspan="6" style="color:var(--dim);text-align:center">لا صناديق بعد — الفيد يجمع</td></tr>';
+  const r=s.recent||[];
+  document.getElementById('trades').innerHTML=r.length?
+    '<h2>آخر الصفقات الورقية</h2><div class="wrap"><table><thead><tr><th class="b">الرمز</th><th>الاتجاه</th><th>R</th><th>السبب</th></tr></thead><tbody>'
+    +r.slice().reverse().map(t=>'<tr><td class="b">'+t.symbol+'</td><td>'+t.side
+    +'</td><td style="color:'+(t.realizedR>0?'var(--ok)':'var(--bad)')+'">'+f(t.realizedR,2)
+    +'</td><td>'+t.reason+'</td></tr>').join('')+'</tbody></table></div>':'';
+  document.getElementById('gate').textContent=
+    'البوابة تطلب '+(d.minSamples||30)+' عيّنة و'+need+' بلوكات لكل صندوق، والبلوك '
+    +((d.maxHoldMinutes||240)/60)+' ساعات — يعني '+need*((d.maxHoldMinutes||240)/60)
+    +' ساعة كحد أدنى قبل أن يصبح أي صندوق قابلاً للحكم. وقف '+(d.stopR||1)
+    +'R، الوقف الزاحف يفتح عند '+(d.trailActivateR||1.5)+'R ويترك '+(d.trailGivebackR||0.75)
+    +'R، التكلفة '+((d.costRoundTrip||0.0014)*10000).toFixed(0)+' نقطة أساس ذهاب وعودة ومحسوبة داخل كل لِيبل. بحث ورقي فقط — لا أوامر حقيقية.';
+}
+async function tick(){
+  try{const r=await fetch('/api',{cache:'no-store'});paint(await r.json());}
+  catch(e){document.getElementById('sub').textContent='تعذّر الوصول للبيانات';}
+}
+tick();setInterval(tick,15000);
+</script></body></html>`;
+
+// ---------------------------------------------------------------------------
 async function live() {
   const { default: WebSocket } = await import('ws');
   const lab = new Lab();
   const sockets = new Set();
   let symbols = [], lastMessage = 0, errors = 0, started = false;
 
+  const snapshot = () => ({
+    ...lab.stats(),
+    market: {
+      symbols: symbols.length,
+      sockets: [...sockets].filter(s => s.readyState === WebSocket.OPEN).length,
+      lastMessageAt: lastMessage ? new Date(lastMessage).toISOString() : null,
+      feedFresh: Date.now() - lastMessage < 90000,
+      errors, started,
+    },
+  });
+
   const server = http.createServer((req, res) => {
-    res.setHeader('Content-Type', 'application/json');
+    const path = (req.url || '/').split('?')[0];
     res.setHeader('Cache-Control', 'no-store');
-    res.end(JSON.stringify({
-      ...lab.stats(),
-      market: {
-        symbols: symbols.length,
-        sockets: [...sockets].filter(s => s.readyState === WebSocket.OPEN).length,
-        lastMessageAt: lastMessage ? new Date(lastMessage).toISOString() : null,
-        feedFresh: Date.now() - lastMessage < 90000,
-        errors, started,
-      },
-    }));
+    if (path === '/api' || path === '/api/lab') {
+      res.setHeader('Content-Type', 'application/json');
+      return res.end(JSON.stringify(snapshot()));
+    }
+    if (path === '/healthz') {
+      res.setHeader('Content-Type', 'text/plain');
+      return res.end(snapshot().market.feedFresh ? 'ok' : 'stale');
+    }
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.end(DASHBOARD);
   });
   server.listen(Number(process.env.PORT || 8080), '0.0.0.0',
     () => console.log('LAB_BOOT EXPLOSION LAB - RESEARCH / PAPER ONLY - listening'));
