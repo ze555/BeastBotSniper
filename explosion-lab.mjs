@@ -717,6 +717,53 @@ export async function selfTest() {
   assert(upKeys.some(k => k.endsWith('|up')), 'rising OI must produce an up band: ' + upKeys.join(' '));
   assert(noneKeys.every(k => k.endsWith('|unknown')), 'without a series every band is unknown');
 
+  // Walk-forward: the held-out period must be excluded from training, and a
+  // bucket that only works in one period must be rejected however good its
+  // pooled average looks. This is the check that stops a regime artefact from
+  // being presented as an edge.
+  {
+    const span = 30 * 86400000, base = 1700000000000;
+    const mk = (kind, netR, period, n) => Array.from({ length: n }, (_, i) => ({
+      kind, netR, endAt: base + period * span + Math.floor(i * span / n),
+    }));
+    // "onlyEarly" is strongly profitable in period 0 and loses later.
+    const fake = [
+      ...mk('onlyEarly', 4.0, 0, 60), ...mk('onlyEarly', -1.0, 1, 60), ...mk('onlyEarly', -1.0, 2, 60),
+      ...mk('always', 0.5, 0, 60), ...mk('always', 0.5, 1, 60), ...mk('always', 0.5, 2, 60),
+    ];
+    const pooled = new Model();
+    for (const s of fake) pooled.learn(s.kind, s.netR, s.endAt);
+    const ps = pooled.stats();
+    assert(ps['onlyEarly'].meanR > 0, 'the pooled average must flatter the regime artefact');
+
+    // Rebuild the walk-forward logic over the same samples.
+    const t0 = Math.min(...fake.map(s => s.endAt)), t1 = Math.max(...fake.map(s => s.endAt));
+    const sl = (k, parts = 3) => fake.filter(s => {
+      const w = (t1 - t0) / parts;
+      return s.endAt >= t0 + k * w && (k === parts - 1 ? true : s.endAt < t0 + (k + 1) * w);
+    });
+    const train = new Model();
+    for (const k of [0, 1]) for (const s of sl(k)) train.learn(s.kind, s.netR, s.endAt);
+    const hold = new Model();
+    for (const s of sl(2)) hold.learn(s.kind, s.netR, s.endAt);
+    const perMean = [0, 1, 2].map(k => {
+      const m = new Model();
+      for (const s of sl(k)) m.learn(s.kind, s.netR, s.endAt);
+      return m.stats();
+    });
+
+    // Training must not contain any held-out sample.
+    const trainMax = Math.max(...[0, 1].flatMap(k => sl(k)).map(s => s.endAt));
+    const holdMin = Math.min(...sl(2).map(s => s.endAt));
+    assert(trainMax < holdMin, 'training samples must all precede the held-out period');
+
+    const earlyStable = [0, 1, 2].every(k => (perMean[k]['onlyEarly']?.meanR ?? -1) > 0);
+    const alwaysStable = [0, 1, 2].every(k => (perMean[k]['always']?.meanR ?? -1) > 0);
+    assert.equal(earlyStable, false, 'a one-period bucket must fail the stability rule');
+    assert.equal(alwaysStable, true, 'a bucket positive in every period must pass stability');
+    assert((hold.stats()['onlyEarly']?.meanR ?? 0) < 0, 'the held-out period must expose it as negative');
+  }
+
   // metrics 404 means the symbol had no metrics that day, not an error
   assert.equal(await fetchMetricsDay('NOPEUSDT', '2026-01-01', { fetcher: async () => ({ status: 404, ok: false }) }), null);
 
@@ -753,7 +800,7 @@ export async function selfTest() {
 
   // The dashboard is served as a literal, so a typo in an element id fails
   // silently in the browser. Check every id the page script reaches for.
-  for (const id of ['sub', 'tiles', 'rows', 'trades', 'gate']) {
+  for (const id of ['sub', 'tiles', 'rows', 'wf', 'trades', 'gate']) {
     assert(DASHBOARD.includes(`id="${id}"`), `dashboard is missing #${id}`);
     assert(DASHBOARD.includes(`getElementById('${id}')`), `dashboard never uses #${id}`);
   }
@@ -768,7 +815,7 @@ export async function selfTest() {
     assert(key in shape.design, `design is missing ${key}`);
   }
 
-  console.log('EXPLOSION-LAB self-test PASS: window integrity, magnitude preserved, baseline-sized stop, costed labels, runner trail, short symmetry, conservative intrabar, multiplicity deflation, gate holds, dashboard wiring, zip and csv readers, causal offline pipeline, oi parsing and look-ahead guard');
+  console.log('EXPLOSION-LAB self-test PASS: window integrity, magnitude preserved, baseline-sized stop, costed labels, runner trail, short symmetry, conservative intrabar, multiplicity deflation, gate holds, dashboard wiring, zip and csv readers, causal offline pipeline, oi parsing and look-ahead guard, walk-forward holdout isolation');
 }
 
 // ---------------------------------------------------------------------------
@@ -862,6 +909,16 @@ export async function fetchDay(symbol, date, { fetcher = fetch } = {}) {
 
 // Walk one symbol's history through the same feature -> label pipeline the live
 // lab uses, with non-overlapping signals.
+// Collect labelled samples without committing them to a model, so the same
+// single pass can be sliced into training and held-out periods afterwards.
+export function collectSamples(bars, oiSeries = null, counters = { signals: 0, labels: 0, gaps: 0, withOi: 0 }, out = []) {
+  const sink = {
+    learn(kind, netR, endAt) { out.push({ kind, netR, endAt }); return true; },
+  };
+  learnFromBars(sink, bars, counters, oiSeries);
+  return out;
+}
+
 export function learnFromBars(model, bars, counters = { signals: 0, labels: 0, gaps: 0, withOi: 0 }, oiSeries = null) {
   let i = WINDOW;
   while (i < bars.length) {
@@ -900,12 +957,14 @@ export async function runHistory({
   log = (...a) => console.log(...a),
   fetcher = fetch,
   useOi = process.env.LAB_USE_OI !== '0',
+  split = Number(process.env.LAB_SPLIT || 3),
 } = {}) {
   const dates = archiveDates(days);
   const counters = { signals: 0, labels: 0, gaps: 0, withOi: 0 };
   let files = 0, missing = 0, failed = 0, barsTotal = 0;
   let oiFiles = 0, oiMissing = 0, oiFailed = 0, oiPoints = 0;
-  log(`LAB_HISTORY start days=${days} symbols=${symbols.length} oi=${useOi ? 'on' : 'off'} range=${dates[0]}..${dates.at(-1)}`);
+  const samples = [];
+  log(`LAB_HISTORY start days=${days} symbols=${symbols.length} oi=${useOi ? 'on' : 'off'} split=${split} range=${dates[0]}..${dates.at(-1)}`);
 
   for (const symbol of symbols) {
     let bars = [];
@@ -939,8 +998,83 @@ export async function runHistory({
       if (points.length >= 2) oiSeries = oiChangeSeries(bars, points);
     }
 
-    learnFromBars(model, bars, counters, oiSeries);
-    log(`LAB_HISTORY ${symbol} bars=${bars.length} oiPoints=${oiSeries ? 'yes' : 'no'} signals=${counters.signals} labels=${counters.labels} withOi=${counters.withOi}`);
+    // One pass: collect the samples, then feed the pooled model and keep them
+    // for the time-sliced walk-forward below.
+    const before = samples.length;
+    collectSamples(bars, oiSeries, counters, samples);
+    for (let k = before; k < samples.length; k++) {
+      model.learn(samples[k].kind, samples[k].netR, samples[k].endAt);
+    }
+    log(`LAB_HISTORY ${symbol} bars=${bars.length} oi=${oiSeries ? 'yes' : 'no'} signals=${counters.signals} labels=${counters.labels} withOi=${counters.withOi}`);
+  }
+
+  // Walk-forward validation. The window is cut into equal periods in TIME, not
+  // in sample count: the last period is never used for training and is scored
+  // only once, at the end. A bucket is a candidate only if the training periods
+  // say so, every period individually is positive, and the held-out period
+  // clears the same gate. Any one of those failing is a rejection.
+  let walkForward = null;
+  if (split > 1 && samples.length) {
+    const t0 = Math.min(...samples.map(s => s.endAt));
+    const t1 = Math.max(...samples.map(s => s.endAt));
+    const span = (t1 - t0) / split;
+    const slice = k => samples.filter(s =>
+      s.endAt >= t0 + k * span && (k === split - 1 ? true : s.endAt < t0 + (k + 1) * span));
+
+    const periodModels = [];
+    for (let k = 0; k < split; k++) {
+      const m = new Model();
+      for (const s of slice(k)) m.learn(s.kind, s.netR, s.endAt);
+      periodModels.push(m);
+    }
+    const trainModel = new Model();
+    for (let k = 0; k < split - 1; k++) {
+      for (const s of slice(k)) trainModel.learn(s.kind, s.netR, s.endAt);
+    }
+    const holdModel = periodModels[split - 1];
+
+    const trainStats = trainModel.stats();
+    const holdStats = holdModel.stats();
+    const periodStats = periodModels.map(m => m.stats());
+
+    const rows = {};
+    for (const kind of new Set([...Object.keys(trainStats), ...Object.keys(holdStats)])) {
+      const tr = trainStats[kind], ho = holdStats[kind];
+      const per = periodStats.map(ps => (ps[kind] ? ps[kind].meanR : null));
+      const trainEligible = !!(tr && tr.eligible);
+      // Stability: every period that has a usable estimate must be positive,
+      // and no period may be missing an estimate entirely.
+      const stable = per.length === split && per.every(v => v !== null && v > 0);
+      const holdoutPass = !!(ho && ho.eligible);
+      rows[kind] = {
+        trainSamples: tr ? tr.samples : 0,
+        trainMeanR: tr ? tr.meanR : null,
+        trainLower: tr ? tr.lower : null,
+        holdoutSamples: ho ? ho.samples : 0,
+        holdoutMeanR: ho ? ho.meanR : null,
+        holdoutLower: ho ? ho.lower : null,
+        holdoutProfitFactor: ho ? ho.profitFactor : null,
+        perPeriodMeanR: per,
+        trainEligible, stable, holdoutPass,
+        candidate: trainEligible && stable && holdoutPass,
+      };
+    }
+    const candidates = Object.entries(rows).filter(([, v]) => v.candidate).map(([k]) => k);
+    const stableOnly = Object.entries(rows).filter(([, v]) => v.stable).map(([k]) => k);
+    walkForward = {
+      periods: split,
+      periodDays: Math.round(span / 86400000 * 10) / 10,
+      trainedOn: split - 1,
+      heldOut: 1,
+      rows, candidates, stableOnly,
+      rule: 'candidate = training periods eligible AND every period positive AND held-out period clears the same gate',
+    };
+    log('LAB_WALKFORWARD ' + JSON.stringify({
+      periods: split, periodDays: walkForward.periodDays,
+      buckets: Object.keys(rows).length,
+      stable: stableOnly.length, candidates,
+    }));
+    log('LAB_WALKFORWARD rows ' + JSON.stringify(rows));
   }
 
   const stats = model.stats();
@@ -954,6 +1088,7 @@ export async function runHistory({
   return {
     model, stats, eligible, counters, files, missing, failed, bars: barsTotal,
     oi: { files: oiFiles, missing: oiMissing, failed: oiFailed, points: oiPoints },
+    walkForward,
   };
 }
 
@@ -995,6 +1130,7 @@ border-radius:9px;padding:10px 13px;color:var(--dim);font-size:12.5px;margin-top
 <div class="wrap"><table><thead><tr>
 <th class="b">الصندوق</th><th>عيّنات</th><th>بلوكات</th><th>متوسط R</th><th>الحد الأدنى</th><th>عامل ربح</th>
 </tr></thead><tbody id="rows"></tbody></table></div>
+<div id="wf"></div>
 <div id="trades"></div>
 <div class="note" id="gate"></div>
 <script>
@@ -1024,6 +1160,22 @@ function paint(s){
       +'<td>'+v.samples+'</td><td>'+v.blocks+'/'+need+'</td><td>'+f(v.meanR,3)
       +'</td><td>'+f(v.lower,3)+'</td><td>'+f(v.profitFactor,2)+'</td></tr>';
   }).join(''):'<tr><td colspan="6" style="color:var(--dim);text-align:center">لا صناديق بعد — الفيد يجمع</td></tr>';
+  const wf=s.walkForward;
+  if(wf){
+    const rows=Object.entries(wf).sort((a,b)=>(b[1].holdoutMeanR??-99)-(a[1].holdoutMeanR??-99)).slice(0,14);
+    const cand=rows.filter(([,v])=>v.candidate).length;
+    const tick=b=>b?'<span style="color:var(--ok)">✓</span>':'<span style="color:var(--bad)">✗</span>';
+    document.getElementById('wf').innerHTML=
+      '<h2>التحقق الزمني — تلقين على الفترات الأولى، الأخيرة محجوبة</h2>'
+      +'<div class="wrap"><table><thead><tr><th class="b">الصندوق</th><th>تلقين</th>'
+      +'<th>محجوب n</th><th>محجوب R</th><th>كل فترة</th><th>مؤهل</th><th>ثابت</th><th>عدّى المحجوب</th></tr></thead><tbody>'
+      +rows.map(([k,v])=>'<tr><td class="b" style="color:'+(v.candidate?'var(--ok)':'var(--ink)')+'">'+k+'</td>'
+        +'<td>'+v.trainSamples+'</td><td>'+v.holdoutSamples+'</td>'
+        +'<td style="color:'+((v.holdoutMeanR??-1)>0?'var(--ok)':'var(--bad)')+'">'+f(v.holdoutMeanR,3)+'</td>'
+        +'<td style="font-size:11px">'+(v.perPeriodMeanR||[]).map(x=>f(x,2)).join(' · ')+'</td>'
+        +'<td>'+tick(v.trainEligible)+'</td><td>'+tick(v.stable)+'</td><td>'+tick(v.holdoutPass)+'</td></tr>').join('')
+      +'</tbody></table></div><div class="note">مرشّحون: <b>'+cand+'</b> — ويلزم الثلاثة معاً: مؤهل في التلقين، وموجب في كل فترة على حدة، وعدّى نفس البوابة على الفترة المحجوبة.</div>';
+  }
   const r=s.recent||[];
   document.getElementById('trades').innerHTML=r.length?
     '<h2>آخر الصفقات الورقية</h2><div class="wrap"><table><thead><tr><th class="b">الرمز</th><th>الاتجاه</th><th>R</th><th>السبب</th></tr></thead><tbody>'
@@ -1066,10 +1218,12 @@ async function live() {
     : DEFAULT_HISTORY_SYMBOLS;
   const useLiveOi = process.env.LAB_USE_OI !== '0';
   let oiPolls = 0, oiPollErrors = 0, oiLastAt = null;
+  let walkForwardRows = null;
 
   const snapshot = () => ({
     ...lab.stats(),
     seed,
+    walkForward: walkForwardRows,
     oiFeed: {
       enabled: useLiveOi, polls: oiPolls, errors: oiPollErrors,
       lastAt: oiLastAt, coverage: lab.oiCoverage(), symbols: seedSymbols.length,
@@ -1210,7 +1364,16 @@ async function live() {
         failed: r.failed, bars: r.bars, signals: r.counters.signals,
         labels: r.counters.labels, buckets: Object.keys(r.stats).length,
         eligible: r.eligible, finishedAt: new Date().toISOString(),
+        walkForward: r.walkForward ? {
+          periods: r.walkForward.periods, periodDays: r.walkForward.periodDays,
+          stable: r.walkForward.stableOnly.length,
+          candidates: r.walkForward.candidates, rule: r.walkForward.rule,
+        } : null,
       };
+      // Only the pooled model is kept for live decisions, and the gate still
+      // judges it. The walk-forward result is the honest read on whether any
+      // bucket deserves attention at all.
+      if (r.walkForward) walkForwardRows = r.walkForward.rows;
       console.log('LAB_SEED ' + JSON.stringify(seed));
     } catch (e) {
       seed = { state: 'failed', days: seedDays, error: e.message };
