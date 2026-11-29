@@ -541,7 +541,7 @@ async function live() {
     }));
   });
   server.listen(Number(process.env.PORT || 8080), '0.0.0.0',
-    () => console.log('EXPLOSION LAB — RESEARCH / PAPER ONLY — listening'));
+    () => console.log('LAB_BOOT EXPLOSION LAB - RESEARCH / PAPER ONLY - listening'));
 
   function connect(group) {
     // The /market/stream path is required: the bare /stream path still accepts
@@ -598,8 +598,10 @@ async function live() {
 
   setInterval(() => {
     const s = lab.stats();
-    console.log(JSON.stringify({
-      type: 'LAB_STATUS', engine: s.engine, counters: s.counters,
+    // The prefix is load-bearing: Railway parses a pure-JSON log line as
+    // structured data and renders nothing, so the whole status line vanishes.
+    console.log('LAB_STATUS ' + JSON.stringify({
+      engine: s.engine, counters: s.counters,
       balance: Number(s.balance.toFixed(2)), open: s.open,
       eligibleBuckets: s.eligibleBuckets,
       topBuckets: Object.fromEntries(Object.entries(s.buckets).slice(0, 6)),
