@@ -1196,7 +1196,61 @@ export function selfTest() {
     assert.equal(fresh.stats().positions[0].buys, 1, 'the fill lands on the next bar');
   }
 
-  console.log('ROTATION-LAB self-test PASS: no free money on a flat path, trails a rally, beats a decline, harvests a range, fees charged and scaled, next-open causality, grid accumulates, no leverage or shorting, a collapse reads as a loss, FIFO round trips, de-risk beats averaging down, equal risk contributions, live book runs the measured rule and has no order path');
+  // Volatility-targeted time-series momentum: the evidence-based design, so
+  // its two claims must hold mechanically before any backtest is believed --
+  // momentum decides whether to be in, volatility decides how much.
+  {
+    const day = 86400000;
+    const mkd = prices => prices.map((p, i) => ({
+      time: 1700000000000 + i * day, open: p, high: p * 1.01, low: p * 0.99,
+      close: p, quoteVolume: 1000, takerBuyQuote: 600,
+    }));
+    const opts = { lookbackDays: 30, volWindow: 20, targetVol: 0.30, maxExposure: 1 };
+
+    // A sustained decline: momentum is negative, so it must sit in cash and
+    // lose almost nothing while holding loses nearly everything.
+    const down = runVolTarget(mkd(Array.from({ length: 400 }, (_, i) => 100 * (1 - i * 0.002))), opts);
+    assert(down, 'vol target must run');
+    assert(down.daysLongPct < 15, 'a decline must keep it out of the market: ' + down.daysLongPct);
+    assert(down.returnPct > -15, 'sitting in cash must avoid most of the fall: ' + down.returnPct);
+    assert(down.vsHoldPoints > 30, 'it must beat holding substantially through a decline');
+
+    // A steady rally: momentum positive, so it must be invested and make money.
+    const up = runVolTarget(mkd(Array.from({ length: 400 }, (_, i) => 100 * (1 + i * 0.002))), opts);
+    assert(up.daysLongPct > 85, 'a rally must keep it long: ' + up.daysLongPct);
+    assert(up.returnPct > 0, 'a rally must make money');
+
+    // Volatility targeting must cut size when volatility is high. Same upward
+    // drift, one path calm and one violent: the violent one must hold less.
+    const calmUp = runVolTarget(mkd(Array.from({ length: 400 }, (_, i) =>
+      100 * (1 + i * 0.002) * (1 + 0.002 * Math.sin(i)))), opts);
+    const wildUp = runVolTarget(mkd(Array.from({ length: 400 }, (_, i) =>
+      100 * (1 + i * 0.002) * (1 + 0.12 * Math.sin(i)))), opts);
+    assert(wildUp.avgExposure < calmUp.avgExposure,
+      'higher volatility must mean smaller exposure: ' + wildUp.avgExposure + ' vs ' + calmUp.avgExposure);
+
+    // No leverage anywhere, whatever the vol target would ask for.
+    for (const res of [down, up, calmUp, wildUp]) {
+      assert(res.avgExposure <= 1 + 1e-9, 'exposure must never exceed 1');
+      assert(res.usdEnd >= -1e-6, 'cash must never go negative');
+      assert(res.unitsEnd >= -1e-6, 'the book must never go short');
+    }
+    // Too little history for the lookback must return null, not a guess.
+    assert.equal(runVolTarget(mkd(Array.from({ length: 20 }, () => 100)), opts), null);
+
+    // Month list must end with last month, never the incomplete current one.
+    const months = archiveMonths(3, new Date('2026-11-29T00:00:00Z'));
+    assert.deepEqual(months, ['2026-08', '2026-09', '2026-10']);
+    assert(!months.includes('2026-11'), 'the current month is incomplete and must be excluded');
+
+    // Annualised volatility must rank paths and refuse a short series.
+    const c = Array.from({ length: 60 }, (_, i) => 100 + Math.sin(i) * 0.1);
+    const w = Array.from({ length: 60 }, (_, i) => 100 + Math.sin(i) * 10);
+    assert(annualisedVol(w, 30) > annualisedVol(c, 30));
+    assert.equal(annualisedVol([100, 101], 30), null);
+  }
+
+  console.log('ROTATION-LAB self-test PASS: no free money on a flat path, trails a rally, beats a decline, harvests a range, fees charged and scaled, next-open causality, grid accumulates, no leverage or shorting, a collapse reads as a loss, FIFO round trips, de-risk beats averaging down, equal risk contributions, live book runs the measured rule and has no order path, momentum gates entry and volatility sizes it');
 }
 
 // ---------------------------------------------------------------------------
@@ -1230,6 +1284,7 @@ border-radius:9px;padding:10px 13px;color:var(--dim);font-size:12.5px;margin-top
 <h1>Rotation Lab</h1>
 <div class="sub" id="sub">...</div>
 <div class="grid" id="tiles"></div>
+<div id="vt"></div>
 <div id="bt"></div>
 <h2>المراكز الورقية</h2>
 <div class="wrap"><table><thead><tr><th class="b">الرمز</th><th>الحالة</th><th>قيمة $</th><th>لو احتفظت $</th>
@@ -1270,6 +1325,33 @@ function paint(s){
     +r.map(x=>'<tr><td class="b">'+(x.at||'').slice(11,19)+'</td><td class="b">'+x.symbol
     +'</td><td style="color:'+(x.side==='BUY'?'var(--ok)':'var(--bad)')+'">'+x.side+'</td><td>'+f(x.usd)
     +'</td><td>'+f(x.price,4)+'</td></tr>').join('')+'</tbody></table></div>':'';
+  const vt=s.volTarget;
+  if(vt&&vt.summary){
+    const v=vt.summary;
+    let h='<h2>الزخم الزمني + استهداف التقلب — '+vt.months+' شهر بيانات يومية</h2>'
+      +'<div class="card" style="margin-bottom:9px"><div style="font-size:12.5px;color:var(--dim)">'
+      +'عائد وسيط <b style="color:'+col(v.medianReturnPct)+'">'+f(v.medianReturnPct,2)+'%</b> · '
+      +'الاحتفاظ <b>'+f(v.medianHoldReturnPct,2)+'%</b> · '
+      +'الفرق <b style="color:'+col(v.medianVsHoldPoints)+'">'+f(v.medianVsHoldPoints,2)+' نقطة</b><br>'
+      +'أقصى تراجع وسيط <b style="color:var(--bad)">'+f(v.medianMaxDrawdownPct,1)+'%</b> · '
+      +'شارب وسيط <b>'+f(v.medianSharpe,2)+'</b> · تعرّض وسيط <b>'+f(v.medianAvgExposure,2)+'</b><br>'
+      +'رابح <b>'+v.positiveCount+'/'+v.symbols+'</b> · تفوّق على الاحتفاظ <b>'+v.beatHoldCount+'/'+v.symbols+'</b><br>'
+      +'<span style="color:var(--ink)">رابح في <b>كل</b> الفترات: <b style="color:'
+      +(v.positiveEveryPeriod.length?'var(--ok)':'var(--bad)')+'">'
+      +(v.positiveEveryPeriod.length?v.positiveEveryPeriod.join(', '):'لا أحد')+'</b></span></div></div>';
+    if(vt.perSymbol){
+      h+='<div class="wrap"><table><thead><tr><th class="b">الرمز</th><th>عائد %</th><th>احتفاظ %</th>'
+        +'<th>الفرق</th><th>تراجع %</th><th>شارب</th><th>تعرّض</th><th>طويل %</th><th>كل فترة %</th></tr></thead><tbody>'
+        +Object.entries(vt.perSymbol).map(([k,x])=>'<tr><td class="b">'+k+'</td>'
+        +'<td style="color:'+col(x.returnPct)+'">'+f(x.returnPct,1)+'</td><td>'+f(x.holdReturnPct,1)+'</td>'
+        +'<td style="color:'+col(x.vsHoldPoints)+'">'+f(x.vsHoldPoints,1)+'</td>'
+        +'<td>'+f(x.maxDrawdownPct,1)+'</td><td>'+f(x.sharpe,2)+'</td><td>'+f(x.avgExposure,2)+'</td>'
+        +'<td>'+f(x.daysLongPct,0)+'</td><td style="font-size:11px">'
+        +(x.periods||[]).map(y=>f(y,1)).join(' · ')+'</td></tr>').join('')+'</tbody></table></div>'
+        +'<div class="note">شارب هنا <b>إرشادي فقط</b>: أدبيات زخم الكريبتو ترصد تبايناً بقوانين قوى بلا متوسط معرَّف إحصائياً، وعندها تفقد نسبة شارب معناها.</div>';
+    }
+    document.getElementById('vt').innerHTML=h;
+  }
   const b=s.backtest;
   if(b&&b.summary){
     let h='<h2>الاختبار التاريخي — '+b.days+' يوم، '+b.split+' فترات، كل فترة تبدأ من $'+(s.startUsd||1000)+'</h2>';
@@ -1310,11 +1392,12 @@ async function live() {
     ? process.env.ROT_SYMBOLS.split(',').map(s => s.trim().toUpperCase()).filter(Boolean)
     : DEFAULT_HISTORY_SYMBOLS;
   const book = new PaperBook({ startUsd: START_USD, symbols });
-  let lastMessage = 0, errors = 0, backtest_ = null;
+  let lastMessage = 0, errors = 0, backtest_ = null, volTarget_ = null;
 
   const snapshot = () => ({
     ...book.stats(),
     backtest: backtest_,
+    volTarget: volTarget_,
     market: {
       symbols: symbols.length,
       lastMessageAt: lastMessage ? new Date(lastMessage).toISOString() : null,
@@ -1348,6 +1431,25 @@ async function live() {
         portfolio: r.portfolio, files: r.files,
       };
     } catch (e) { console.error('ROT_BACKTEST failed:', e.message); }
+  }
+
+  // The evidence-based run: two years of daily bars, momentum gating entry and
+  // volatility sizing it, scored per period with the last one held out.
+  if (process.env.VT_MONTHS !== '0') {
+    try {
+      const v = await backtestVolTarget({ symbols });
+      volTarget_ = {
+        months: v.months, split: v.split, summary: v.summary, files: v.files,
+        perSymbol: Object.fromEntries(Object.entries(v.perSymbol).map(([k, x]) => [k, {
+          market: x.market, dailyBars: x.dailyBars,
+          returnPct: x.whole.returnPct, holdReturnPct: x.whole.holdReturnPct,
+          vsHoldPoints: x.whole.vsHoldPoints, maxDrawdownPct: x.whole.maxDrawdownPct,
+          sharpe: x.whole.sharpe, avgExposure: x.whole.avgExposure,
+          daysLongPct: x.whole.daysLongPct, trades: x.whole.trades,
+          periods: x.periods.map(pp => pp.returnPct),
+        }])),
+      };
+    } catch (e) { console.error('VT_BACKTEST failed:', e.message); }
   }
 
   function connect(group) {
@@ -1390,8 +1492,278 @@ async function live() {
   }, 60000);
 }
 
+
+// ---------------------------------------------------------------------------
+// Time-series momentum with volatility targeting, on DAILY bars.
+//
+// This is the one design in this repository that rests on published evidence
+// rather than on an idea of ours:
+//
+//   Moskowitz, Ooi & Pedersen, "Time Series Momentum", JFE 104(2) 2012 --
+//   past 12-month return predicts the next period's sign across equity, bond,
+//   currency and commodity futures; not explained by standard risk factors,
+//   crash risk, or transaction costs.
+//
+//   Harvey, Hoyle, Korgaonkar, Rattray, Sargaison & Van Hemert, "The Impact of
+//   Volatility Targeting" (2018), and Moreira & Muir, "Volatility Managed
+//   Portfolios" (NBER 22208) -- scaling exposure inversely to realised
+//   volatility raises the Sharpe ratio for risk assets and reduces the
+//   likelihood of extreme returns and the maximum drawdown across asset
+//   classes.
+//
+// Two honest caveats carried in code rather than left in a conversation:
+//
+//   - the crypto evidence is contested. One study reports time-series momentum
+//     at ~32% a year; another ("Cryptocurrency Momentum: Is It an Illusion?")
+//     finds the realised variances follow power laws with no statistically
+//     defined mean or variance, which would make any Sharpe ratio here
+//     meaningless. So sharpe is reported with that warning attached.
+//   - the published signal is 12-month. A 90-day window cannot test it; it
+//     gives three observations. This runs on two years of daily bars, which is
+//     recent enough to be the same market and long enough for the signal to
+//     mean something, and still too short to be conclusive.
+//
+// No leverage: exposure is capped at 1.0, so the vol target can only ever
+// reduce the position, never gear it.
+// ---------------------------------------------------------------------------
+const TRADING_DAYS = 365;          // crypto trades every day
+
+export function annualisedVol(dailyCloses, window) {
+  if (!dailyCloses || dailyCloses.length < window + 1) return null;
+  const slice = dailyCloses.slice(-(window + 1));
+  const rets = [];
+  for (let i = 1; i < slice.length; i++) {
+    if (slice[i - 1] > 0 && slice[i] > 0) rets.push(Math.log(slice[i] / slice[i - 1]));
+  }
+  if (rets.length < Math.max(5, window / 2)) return null;
+  const m = rets.reduce((s, x) => s + x, 0) / rets.length;
+  const v = rets.reduce((s, x) => s + (x - m) ** 2, 0) / (rets.length - 1);
+  const sd = Math.sqrt(v) * Math.sqrt(TRADING_DAYS);
+  return sd > 0 ? sd : null;
+}
+
+export function runVolTarget(bars, {
+  startUsd = START_USD, fee = FEE,
+  lookbackDays = Number(process.env.VT_LOOKBACK || 90),
+  volWindow = Number(process.env.VT_VOL_WINDOW || 30),
+  targetVol = Number(process.env.VT_TARGET_VOL || 0.30),
+  maxExposure = Number(process.env.VT_MAX_EXP || 1.0),
+  band = Number(process.env.VT_BAND || 0.10),
+  minTradeUsd = MIN_TRADE_USD,
+} = {}) {
+  const need = Math.max(lookbackDays, volWindow) + 2;
+  if (!bars || bars.length < need + 10) return null;
+  const p0 = bars[need].open;
+  if (!(p0 > 0)) return null;
+
+  let usd = startUsd, coin = 0, fees = 0, trades = 0, turnover = 0;
+  const closes = bars.map(b => b.close);
+  const rt = new RoundTrips();
+  let peak = startUsd, maxDd = 0;
+  let expSum = 0, expDays = 0, daysLong = 0;
+  const equitySeries = [];
+  const curve = [];
+
+  for (let i = need; i < bars.length - 1; i++) {
+    const close = bars[i].close, next = bars[i + 1].open;
+    if (!(close > 0) || !(next > 0)) continue;
+
+    const eq = usd + coin * close;
+    peak = Math.max(peak, eq);
+    if (peak > 0) maxDd = Math.max(maxDd, (peak - eq) / peak);
+    equitySeries.push(eq);
+    curve.push({ t: bars[i].time, eq: r2(eq) });
+
+    // Signal and risk, both from information available at this close only.
+    const past = closes[i - lookbackDays];
+    const mom = past > 0 ? close / past - 1 : null;
+    const vol = annualisedVol(closes.slice(0, i + 1), volWindow);
+    if (mom === null || vol === null) continue;
+
+    // Momentum decides whether to be in at all; the vol target decides how much.
+    const wanted = mom > 0 ? Math.min(maxExposure, targetVol / vol) : 0;
+    expSum += wanted; expDays++;
+    if (mom > 0) daysLong++;
+
+    const current = eq > 0 ? (coin * close) / eq : 0;
+    if (Math.abs(current - wanted) <= band) continue;
+
+    const eqNext = usd + coin * next;
+    const want = eqNext * wanted, have = coin * next;
+    const delta = want - have, size = Math.abs(delta);
+    if (size < minTradeUsd) continue;
+    if (delta > 0) {
+      const spend = Math.min(size, usd);
+      if (spend < minTradeUsd) continue;
+      const bought = (spend * (1 - fee)) / next;
+      coin += bought; usd -= spend; rt.buy(bought, next, spend * fee);
+      fees += spend * fee; turnover += spend; trades++;
+    } else {
+      const sellCoin = Math.min(size / next, coin);
+      const proceeds = sellCoin * next;
+      if (proceeds < minTradeUsd) continue;
+      coin -= sellCoin; usd += proceeds * (1 - fee);
+      rt.sell(sellCoin, next, proceeds * fee);
+      fees += proceeds * fee; turnover += proceeds; trades++;
+    }
+  }
+
+  const last = bars.at(-1).close;
+  const finalEq = usd + coin * last;
+  const hold = startUsd * (1 - fee) * (last / p0);
+
+  // Sharpe from daily equity changes. Reported, but see the power-law caveat.
+  let sharpe = null;
+  if (equitySeries.length > 30) {
+    const rets = [];
+    for (let i = 1; i < equitySeries.length; i++) {
+      if (equitySeries[i - 1] > 0) rets.push(equitySeries[i] / equitySeries[i - 1] - 1);
+    }
+    const m = rets.reduce((s, x) => s + x, 0) / rets.length;
+    const v = rets.reduce((s, x) => s + (x - m) ** 2, 0) / (rets.length - 1);
+    const sd = Math.sqrt(v);
+    if (sd > 0) sharpe = r4((m / sd) * Math.sqrt(TRADING_DAYS));
+  }
+
+  return {
+    finalUsd: r2(finalEq),
+    returnPct: r4((finalEq / startUsd - 1) * 100),
+    holdUsd: r2(hold),
+    holdReturnPct: r4((hold / startUsd - 1) * 100),
+    vsHoldPoints: r4((finalEq / startUsd - 1) * 100 - (hold / startUsd - 1) * 100),
+    maxDrawdownPct: r4(maxDd * 100),
+    sharpe,
+    sharpeCaveat: 'power-law variance is reported in the crypto momentum literature; treat this as indicative only',
+    avgExposure: expDays ? r4(expSum / expDays) : null,
+    daysLongPct: expDays ? r4((daysLong / expDays) * 100) : null,
+    tradingDays: expDays,
+    trades, feesPaid: r2(fees), turnoverUsd: r2(turnover),
+    usdEnd: r2(usd), unitsEnd: r4(coin),
+    priceChangePct: r4((last / p0 - 1) * 100),
+    lookbackDays, volWindow, targetVol, maxExposure,
+    roundTrip: rt.stats(),
+    curve: curve.slice(-500),
+  };
+}
+
+// Daily bars come from the monthly archive files: 24 files per symbol for two
+// years instead of 730, which is the difference between minutes and an hour.
+export async function fetchMonthlyDaily(symbol, month, { fetcher = fetch, market = 'futures' } = {}) {
+  const base = market === 'spot'
+    ? `https://data.binance.vision/data/spot/monthly/klines/${symbol}/1d`
+    : `https://data.binance.vision/data/futures/um/monthly/klines/${symbol}/1d`;
+  const r = await fetcher(`${base}/${symbol}-1d-${month}.zip`, { signal: AbortSignal.timeout(90000) });
+  if (r.status === 404) return null;
+  if (!r.ok) throw Error(`${symbol} ${market} 1d ${month}: HTTP ${r.status}`);
+  const buf = Buffer.from(await r.arrayBuffer());
+  const entries = unzipEntries(buf);
+  const csv = entries.find(e => e.name.toLowerCase().endsWith('.csv')) || entries[0];
+  if (!csv) throw Error(`${symbol} 1d ${month}: archive held no csv`);
+  return parseKlineCsv(csv.data.toString('utf8'));
+}
+
+export function archiveMonths(count, from = new Date()) {
+  const out = [];
+  // The current month's file is incomplete, so start from last month.
+  const d = new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth(), 1));
+  for (let i = 1; i <= count; i++) {
+    const m = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - i, 1));
+    out.push(`${m.getUTCFullYear()}-${String(m.getUTCMonth() + 1).padStart(2, '0')}`);
+  }
+  return out.reverse();
+}
+
+export async function backtestVolTarget({
+  months = Number(process.env.VT_MONTHS || 24),
+  symbols = (process.env.ROT_SYMBOLS || '').trim()
+    ? process.env.ROT_SYMBOLS.split(',').map(s => s.trim().toUpperCase()).filter(Boolean)
+    : DEFAULT_HISTORY_SYMBOLS,
+  split = Number(process.env.ROT_SPLIT || 3),
+  log = (...a) => console.log(...a),
+  fetcher = fetch,
+} = {}) {
+  const monthList = archiveMonths(months);
+  log(`VT_BACKTEST start months=${months} symbols=${symbols.length} split=${split} `
+    + `range=${monthList[0]}..${monthList.at(-1)}`);
+  const perSymbol = {};
+  let files = 0, missing = 0, failed = 0;
+
+  for (const symbol of symbols) {
+    let bars = [], market = 'futures';
+    for (const m of monthList) {
+      for (const mk of ['futures', 'spot']) {
+        try {
+          const got = await fetchMonthlyDaily(symbol, m, { fetcher, market: mk });
+          if (got && got.length) { files++; bars = bars.concat(got); market = mk; break; }
+          if (mk === 'spot') missing++;
+        } catch (e) { if (mk === 'spot') { failed++; log(`VT warn ${symbol} ${m}: ${e.message}`); } }
+      }
+    }
+    if (bars.length < 200) { log(`VT skip ${symbol}: ${bars.length} daily bars`); continue; }
+    bars.sort((a, b) => a.time - b.time);
+    bars = bars.filter((b, k) => k === 0 || b.time !== bars[k - 1].time);
+
+    const whole = runVolTarget(bars);
+    if (!whole) { log(`VT skip ${symbol}: not enough history for the lookback`); continue; }
+    const t0 = bars[0].time, t1 = bars.at(-1).time, span = (t1 - t0) / split;
+    const periods = [];
+    for (let k = 0; k < split; k++) {
+      // Each period keeps the warm-up bars before it, so the signal is never
+      // computed from the future, and is scored only on its own slice.
+      const end = k === split - 1 ? t1 + 1 : t0 + (k + 1) * span;
+      const slice = bars.filter(b => b.time < end);
+      const from = t0 + k * span;
+      const scored = runVolTarget(slice.filter(b => b.time >= from - (Math.max(whole.lookbackDays, whole.volWindow) + 5) * 86400000));
+      periods.push(scored ? {
+        period: k + 1, returnPct: scored.returnPct, holdReturnPct: scored.holdReturnPct,
+        vsHoldPoints: scored.vsHoldPoints, maxDrawdownPct: scored.maxDrawdownPct,
+        avgExposure: scored.avgExposure, daysLongPct: scored.daysLongPct,
+      } : { period: k + 1, returnPct: null });
+    }
+    perSymbol[symbol] = { market, dailyBars: bars.length, whole, periods };
+    log(`VT ${symbol} [${market}] days=${bars.length} ret=${whole.returnPct}% hold=${whole.holdReturnPct}% `
+      + `vsHold=${whole.vsHoldPoints}pts dd=${whole.maxDrawdownPct}% sharpe=${whole.sharpe} `
+      + `avgExp=${whole.avgExposure} long=${whole.daysLongPct}% trades=${whole.trades} fees=$${whole.feesPaid}`);
+    log(`VT_PERIODS ${symbol} ` + JSON.stringify(periods));
+  }
+
+  const names = Object.keys(perSymbol);
+  const pick = f => names.map(n => f(perSymbol[n])).filter(valid);
+  const mean = a => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
+  const med = a => {
+    if (!a.length) return null;
+    const b = [...a].sort((x, y) => x - y);
+    return b.length % 2 ? b[(b.length - 1) / 2] : (b[b.length / 2 - 1] + b[b.length / 2]) / 2;
+  };
+  const rets = pick(v => v.whole.returnPct);
+  const summary = {
+    symbols: names.length,
+    medianReturnPct: r4(med(rets)), meanReturnPct: r4(mean(rets)),
+    medianHoldReturnPct: r4(med(pick(v => v.whole.holdReturnPct))),
+    medianVsHoldPoints: r4(med(pick(v => v.whole.vsHoldPoints))),
+    medianMaxDrawdownPct: r4(med(pick(v => v.whole.maxDrawdownPct))),
+    medianHoldDrawdown: null,
+    medianSharpe: r4(med(pick(v => v.whole.sharpe))),
+    medianAvgExposure: r4(med(pick(v => v.whole.avgExposure))),
+    positiveCount: rets.filter(x => x > 0).length,
+    beatHoldCount: pick(v => v.whole.vsHoldPoints).filter(x => x > 0).length,
+    positiveEveryPeriod: names.filter(n =>
+      perSymbol[n].periods.every(p => valid(p.returnPct) && p.returnPct > 0)),
+    beatHoldEveryPeriod: names.filter(n =>
+      perSymbol[n].periods.every(p => valid(p.vsHoldPoints) && p.vsHoldPoints > 0)),
+  };
+  log('VT_BACKTEST summary ' + JSON.stringify(summary));
+  log('VT_BACKTEST files ' + JSON.stringify({ files, missing, failed }));
+  return { perSymbol, summary, months, split, files, missing, failed };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   if (process.argv.includes('--self-test')) selfTest();
+  else if (process.argv.includes('--vol-target')) {
+    const mo = process.argv.find(a => a.startsWith('--months='));
+    backtestVolTarget(mo ? { months: Number(mo.split('=')[1]) } : {})
+      .catch(e => { console.error(e); process.exitCode = 1; });
+  }
   else if (process.argv.includes('--backtest')) {
     const d = process.argv.find(a => a.startsWith('--days='));
     backtest(d ? { days: Number(d.split('=')[1]) } : {})
