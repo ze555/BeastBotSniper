@@ -354,6 +354,7 @@ export function runAccumulation(bars, {
   let usd = startUsd, coin = 0, cost = 0;
   let fees = 0, buys = 0, sells = 0, turnover = 0, cuts = 0;
   let lastFill = p0, derisked = false, lowSinceCut = Infinity;
+  let barsInMarket = 0, barsSeen = 0;
   const rt = new RoundTrips();
 
   // Rolling trend mean, computed only from bars already seen.
@@ -373,6 +374,10 @@ export function runAccumulation(bars, {
     const eq = usd + coin * close;
     peak = Math.max(peak, eq);
     if (peak > 0) maxDd = Math.max(maxDd, (peak - eq) / peak);
+    barsSeen++;
+    // Exposure actually carried: cash sitting idle is the cost of safety, and
+    // in a rising market it is the whole cost.
+    if (coin * close > eq * 0.02) barsInMarket++;
     if (i % 120 === 0) curve.push({ t: bars[i].time, eq: r2(eq), units: r4(coin) });
 
     const belowTrend = window.length >= 60 && close < trend * (1 - cutBelow);
@@ -454,6 +459,114 @@ export function runAccumulation(bars, {
     unrealisedUsd: r2(coin * last - cost),
     maxDrawdownPct: r4(maxDd * 100),
     buys, sells, cuts, feesPaid: r2(fees), turnoverUsd: r2(turnover),
+    timeInMarketPct: barsSeen ? r4((barsInMarket / barsSeen) * 100) : null,
+    priceChangePct: r4((last / p0 - 1) * 100),
+    roundTrip: rt.stats(),
+    curve: curve.slice(-400),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Trend-filtered core: the USD-optimising design.
+//
+// runAccumulation protects capital well in a decline but captured 2% of a 90%
+// rally, because its ladder only buys on a 5% dip and a steady rally never
+// offers one -- it sells its slices and watches from cash, in the market 12% of
+// the time. Over a full cycle that loses, since markets rise more than they
+// fall. Avoiding drawdown is not the same as growing dollars.
+//
+// So this one holds a CORE position while the trend is intact, and cuts to a
+// floor only when price breaks clearly below trend. Participation first,
+// protection second, which is the right order when the objective is dollars.
+// ---------------------------------------------------------------------------
+export function runTrendCore(bars, {
+  startUsd = START_USD, fee = FEE,
+  coreW = Number(process.env.TC_CORE_W || 0.6),
+  floorW = Number(process.env.TC_FLOOR_W || 0.1),
+  trendBars = Number(process.env.TC_TREND_BARS || 1440 * 10),
+  cutBelow = Number(process.env.TC_CUT_BELOW || 0.06),
+  restoreAbove = Number(process.env.TC_RESTORE_ABOVE || 0.0),
+  rebalBand = Number(process.env.TC_BAND || 0.12),
+  minTradeUsd = MIN_TRADE_USD,
+} = {}) {
+  if (!bars || bars.length < 120) return null;
+  const p0 = bars[0].open;
+  if (!(p0 > 0)) return null;
+
+  let usd = startUsd, coin = 0, fees = 0, trades = 0, turnover = 0, cuts = 0, restores = 0;
+  let risky = true;
+  const rt = new RoundTrips();
+  let sum = 0; const window = [];
+  let peak = startUsd, maxDd = 0, barsSeen = 0, barsInMarket = 0;
+  const curve = [];
+
+  const trade = (targetW, price) => {
+    const eq = usd + coin * price;
+    if (!(eq > 0) || !(price > 0)) return;
+    const want = eq * targetW, have = coin * price;
+    const delta = want - have, size = Math.abs(delta);
+    if (size < minTradeUsd) return;
+    if (delta > 0) {
+      const spend = Math.min(size, usd);
+      if (spend < minTradeUsd) return;
+      const bought = (spend * (1 - fee)) / price;
+      coin += bought; usd -= spend; rt.buy(bought, price, spend * fee);
+      fees += spend * fee; turnover += spend; trades++;
+    } else {
+      const sellCoin = Math.min(size / price, coin);
+      const proceeds = sellCoin * price;
+      if (proceeds < minTradeUsd) return;
+      coin -= sellCoin; usd += proceeds * (1 - fee);
+      rt.sell(sellCoin, price, proceeds * fee);
+      fees += proceeds * fee; turnover += proceeds; trades++;
+    }
+  };
+
+  for (let i = 0; i < bars.length - 1; i++) {
+    const close = bars[i].close, next = bars[i + 1].open;
+    if (!(close > 0) || !(next > 0)) continue;
+    window.push(close); sum += close;
+    if (window.length > trendBars) sum -= window.shift();
+    const trend = sum / window.length;
+    const ready = window.length >= 60;
+
+    const eq = usd + coin * close;
+    peak = Math.max(peak, eq);
+    if (peak > 0) maxDd = Math.max(maxDd, (peak - eq) / peak);
+    barsSeen++;
+    if (coin * close > eq * 0.02) barsInMarket++;
+    if (i % 120 === 0) curve.push({ t: bars[i].time, eq: r2(eq) });
+
+    if (!ready) { if (coin === 0) trade(coreW, next); continue; }
+
+    const broken = close < trend * (1 - cutBelow);
+    const recovered = close > trend * (1 + restoreAbove);
+
+    if (risky && broken) { risky = false; cuts++; trade(floorW, next); continue; }
+    if (!risky && recovered) { risky = true; restores++; trade(coreW, next); continue; }
+
+    // Inside the regime, keep the weight near target with a wide band so the
+    // core is not churned by noise.
+    const targetW = risky ? coreW : floorW;
+    const w = eq > 0 ? (coin * close) / eq : 0;
+    if (Math.abs(w - targetW) > rebalBand) trade(targetW, next);
+  }
+
+  const last = bars.at(-1).close;
+  const finalEq = usd + coin * last;
+  const hold = startUsd * (1 - fee) * (last / p0);
+  return {
+    finalUsd: r2(finalEq),
+    returnPct: r4((finalEq / startUsd - 1) * 100),
+    holdUsd: r2(hold),
+    holdReturnPct: r4((hold / startUsd - 1) * 100),
+    vsHoldPoints: r4((finalEq / startUsd - 1) * 100 - (hold / startUsd - 1) * 100),
+    captureRatio: (hold / startUsd - 1) > 0
+      ? r4((finalEq / startUsd - 1) / (hold / startUsd - 1)) : null,
+    maxDrawdownPct: r4(maxDd * 100),
+    timeInMarketPct: barsSeen ? r4((barsInMarket / barsSeen) * 100) : null,
+    cuts, restores, trades, feesPaid: r2(fees), turnoverUsd: r2(turnover),
+    unitsEnd: r4(coin), usdEnd: r2(usd),
     priceChangePct: r4((last / p0 - 1) * 100),
     roundTrip: rt.stats(),
     curve: curve.slice(-400),
@@ -528,6 +641,7 @@ export async function backtest({
         rebalance: runRebalance(slice),
         grid: runGrid(slice),
         accumulate: runAccumulation(slice),
+        trendCore: runTrendCore(slice),
       });
     }
     perSymbol[symbol] = {
@@ -535,7 +649,20 @@ export async function backtest({
       whole: {
         rebalance: runRebalance(bars), grid: runGrid(bars),
         accumulate: runAccumulation(bars),
+        trendCore: runTrendCore(bars),
       },
+      periodDetail: periods.map((p, k) => ({
+        period: k + 1,
+        holdPct: p.rebalance ? p.rebalance.holdReturnPct : null,
+        accPct: p.accumulate ? p.accumulate.returnPct : null,
+        corePct: p.trendCore ? p.trendCore.returnPct : null,
+        coreInMarketPct: p.trendCore ? p.trendCore.timeInMarketPct : null,
+        coreCuts: p.trendCore ? p.trendCore.cuts : null,
+        coreCapture: p.trendCore ? p.trendCore.captureRatio : null,
+        accCuts: p.accumulate ? p.accumulate.cuts : null,
+        captureRatio: p.accumulate && p.rebalance && p.rebalance.holdReturnPct > 0
+          ? r4(p.accumulate.returnPct / p.rebalance.holdReturnPct) : null,
+      })),
       periods: periods.map(p => ({
         bars: p.bars,
         priceChangePct: p.rebalance ? p.rebalance.priceChangePct : null,
@@ -546,16 +673,26 @@ export async function backtest({
         accumulateReturnPct: p.accumulate ? p.accumulate.returnPct : null,
         accumulateVsHoldPct: p.accumulate ? p.accumulate.vsHoldPoints : null,
         accumulateCuts: p.accumulate ? p.accumulate.cuts : null,
+        trendCoreReturnPct: p.trendCore ? p.trendCore.returnPct : null,
+        trendCoreVsHoldPct: p.trendCore ? p.trendCore.vsHoldPoints : null,
         holdReturnPct: p.rebalance ? p.rebalance.holdReturnPct : null,
       })),
     };
     const w = perSymbol[symbol].whole.rebalance;
     const ac = perSymbol[symbol].whole.accumulate;
     log(`ROT ${symbol} [${market}] bars=${bars.length} price=${w.priceChangePct}% rebal=${w.returnPct}% hold=${w.holdReturnPct}%`);
+    const tc = perSymbol[symbol].whole.trendCore;
+    if (tc) {
+      log(`ROT_CORE ${symbol} ret=${tc.returnPct}% hold=${tc.holdReturnPct}% vsHold=${tc.vsHoldPoints}pts `
+        + `capture=${tc.captureRatio} dd=${tc.maxDrawdownPct}% inMarket=${tc.timeInMarketPct}% `
+        + `cuts=${tc.cuts} restores=${tc.restores} trades=${tc.trades} fees=$${tc.feesPaid}`);
+    }
     if (ac) {
+      log(`ROT_PERIODS ${symbol} ` + JSON.stringify(perSymbol[symbol].periodDetail));
       log(`ROT_ACC ${symbol} ret=${ac.returnPct}% hold=${ac.holdReturnPct}% vsHold=${ac.vsHoldPoints}pts `
         + `units=${ac.unitsVsAllInPct}% vsBuyOnce cuts=${ac.cuts} buys=${ac.buys} sells=${ac.sells} `
-        + `realised=$${ac.realisedUsd} unrealised=$${ac.unrealisedUsd} cash=$${ac.usdEnd} dd=${ac.maxDrawdownPct}%`);
+        + `realised=$${ac.realisedUsd} unrealised=$${ac.unrealisedUsd} cash=$${ac.usdEnd} `
+        + `dd=${ac.maxDrawdownPct}% inMarket=${ac.timeInMarketPct}%`);
     }
   }
 
@@ -616,11 +753,13 @@ export async function backtest({
   // Aggregate honestly: how often does the rule beat holding, and beat cash?
   const names = Object.keys(perSymbol);
   const summary = {};
-  for (const strat of ['rebalance', 'grid', 'accumulate']) {
+  for (const strat of ['rebalance', 'grid', 'accumulate', 'trendCore']) {
     const rets = names.map(s => perSymbol[s].whole[strat]?.returnPct).filter(valid);
     const vsHold = names.map(s =>
       perSymbol[s].whole[strat]?.vsHoldPct ?? perSymbol[s].whole[strat]?.vsHoldPoints).filter(valid);
     const dd = names.map(s => perSymbol[s].whole[strat]?.maxDrawdownPct).filter(valid);
+    const inMkt = names.map(s => perSymbol[s].whole[strat]?.timeInMarketPct).filter(valid);
+    const cap = names.map(s => perSymbol[s].whole[strat]?.captureRatio).filter(valid);
     const holds = names.map(s => perSymbol[s].whole[strat]?.holdReturnPct).filter(valid);
     const mean = a => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
     const med = a => {
@@ -641,6 +780,8 @@ export async function backtest({
       beatHoldCount: vsHold.filter(x => x > 0).length,
       positiveCount: rets.filter(x => x > 0).length,
       meanMaxDrawdownPct: r4(mean(dd)),
+      medianTimeInMarketPct: inMkt.length ? r4(med(inMkt)) : null,
+      medianCaptureRatio: cap.length ? r4(med(cap)) : null,
       beatHoldEveryPeriod: stable,
       positiveEveryPeriod: profitableEveryPeriod,
     };
