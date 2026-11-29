@@ -1246,14 +1246,14 @@ function paint(s){
   const bk=s.book||{};
   const t=[['القيمة الحالية','$'+f(s.equityUsd)],['العائد %',f(s.returnPct,2)],
     ['لو احتفظت $',f(s.holdUsd)],['مقابل الاحتفاظ (نقاط)',f(s.vsHoldPct,2)],
-    ['صفقات مغلقة',bk.roundTrips||0],
-    ['نسبة الفوز %',bk.winRate===null||bk.winRate===undefined?'—':(bk.winRate*100).toFixed(1)],
-    ['توقّع الصفقة $',f(bk.expectancyUsd,3)],
-    ['عامل الربح',f(bk.profitFactor,2)],
-    ['محقّق $',f(bk.realisedUsd)],['رسوم مدفوعة $',f(s.feesPaid)]];
+    ['نقد $',f(s.cashUsd)],['نقد %',f(s.cashPct,1)],
+    ['محقّق $',f(s.realisedUsd)],['غير محقّق $',f(s.unrealisedUsd)],
+    ['شراء / بيع',(s.buys||0)+' / '+(s.sells||0)],['تخفيفات',s.cuts||0],
+    ['صفقات مغلقة',bk.roundTrips||0],['رسوم $',f(s.feesPaid)]];
+  const tint={1:s.returnPct,3:s.vsHoldPct,6:s.realisedUsd,7:s.unrealisedUsd};
   document.getElementById('tiles').innerHTML=t.map(([k,v],i)=>
     '<div class="card"><div class="k">'+k+'</div><div class="v" style="color:'+
-    ((i===1||i===3)?col(i===1?s.returnPct:s.vsHoldPct):'var(--ink)')+'">'+v+'</div></div>').join('');
+    (i in tint?col(tint[i]):'var(--ink)')+'">'+v+'</div></div>').join('');
   document.getElementById('pos').innerHTML=(s.positions||[]).map(p=>
     '<tr><td class="b">'+p.symbol+'</td>'
     +'<td style="font-size:11px;color:'+(p.state&&p.state[0]==='D'?'var(--warn)':'var(--ok)')+'">'
