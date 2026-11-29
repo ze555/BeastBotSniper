@@ -49,6 +49,24 @@ const finiteBar = b => [b.time, b.open, b.high, b.low, b.close, b.quoteVolume, b
   && b.high >= Math.max(b.open, b.close) && b.low <= Math.min(b.open, b.close)
   && b.quoteVolume > 0 && b.takerBuyQuote >= 0 && b.takerBuyQuote <= b.quoteVolume * 1.000001;
 
+// Binance sends either the raw event or a combined-stream envelope that wraps
+// it in `data`, depending on the path. Reading only one shape silently discards
+// every message while the socket still looks perfectly healthy.
+export function parseKline(text, now = Date.now()) {
+  let payload;
+  try { payload = JSON.parse(text); } catch { return null; }
+  const event = payload?.data ?? payload;
+  const k = event?.k;
+  if (!k || !valid(Number(event.E))) return null;
+  if (Math.abs(now - Number(event.E)) > 90000) return null;
+  if (!k.x) return { closed: false };            // bar still forming
+  const bar = {
+    time: Number(k.t), open: Number(k.o), high: Number(k.h), low: Number(k.l),
+    close: Number(k.c), quoteVolume: Number(k.q), takerBuyQuote: Number(k.Q),
+  };
+  return { closed: true, symbol: k.s, bar };
+}
+
 // Normal quantile (Acklam's rational approximation) — used to deflate the gate
 // for multiplicity: searching N buckets needs a stricter z than searching one.
 export function normalQuantile(p) {
@@ -352,6 +370,20 @@ export class Lab {
 
 // ---------------------------------------------------------------------------
 export function selfTest() {
+  // websocket payloads: both the raw event and the combined envelope must parse,
+  // because reading only one shape looks exactly like a dead feed
+  const now = 1700000000000;
+  const ev = { e: 'kline', E: now, s: 'BTCUSDT', k: { x: true, s: 'BTCUSDT', t: now - MINUTE, o: 1, h: 2, l: 0.5, c: 1.5, q: 10, Q: 6 } };
+  const raw = parseKline(JSON.stringify(ev), now);
+  const wrapped = parseKline(JSON.stringify({ stream: 'btcusdt@kline_1m', data: ev }), now);
+  assert(raw && raw.closed && raw.symbol === 'BTCUSDT', 'raw payload must parse');
+  assert(wrapped && wrapped.closed && wrapped.symbol === 'BTCUSDT', 'combined payload must parse');
+  assert.deepEqual(raw.bar, wrapped.bar);
+  assert.equal(parseKline(JSON.stringify({ ...ev, k: { ...ev.k, x: false } }), now).closed, false);
+  assert.equal(parseKline(JSON.stringify({ e: 'other', E: now }), now), null);
+  assert.equal(parseKline('not json', now), null);
+  assert.equal(parseKline(JSON.stringify({ ...ev, E: now - 200000 }), now), null, 'stale events must be dropped');
+
   // normal quantile sanity
   assert(Math.abs(normalQuantile(0.95) - 1.6449) < 0.001);
   assert(Math.abs(normalQuantile(0.975) - 1.96) < 0.001);
@@ -525,16 +557,11 @@ async function live() {
     ws.on('message', buf => {
       try {
         alive = Date.now();
-        const event = JSON.parse(buf.toString()).data;
-        const k = event?.k;
-        if (!k || !valid(Number(event.E))) return;
-        if (Math.abs(Date.now() - Number(event.E)) > 90000) return;
+        const m = parseKline(buf.toString());
+        if (!m) return;
         lastMessage = Date.now();
-        if (!k.x) return;                       // closed bars only
-        lab.onBar(k.s, {
-          time: Number(k.t), open: Number(k.o), high: Number(k.h), low: Number(k.l),
-          close: Number(k.c), quoteVolume: Number(k.q), takerBuyQuote: Number(k.Q),
-        });
+        if (!m.closed) return;                  // closed bars only
+        lab.onBar(m.symbol, m.bar);
       } catch { errors++; }
     });
     ws.on('error', e => { errors++; console.error('LAB WS error', e.message); });
