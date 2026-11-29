@@ -115,6 +115,93 @@ export function parseKlineCsv(text) {
   return bars;
 }
 
+// ---------------------------------------------------------------------------
+// Open interest from Binance's free metrics archive (5-minute points).
+//
+// Columns are read BY HEADER NAME, not by position. Binance does not document
+// this file's layout, and a silently reordered column would be read as open
+// interest and quietly poison every label, so an absent column is a hard error.
+// ---------------------------------------------------------------------------
+const OI_TIME_KEYS = ['create_time', 'createtime', 'timestamp', 'time'];
+const OI_VALUE_KEYS = ['sum_open_interest', 'sumopeninterest', 'open_interest'];
+
+export function parseMetricsCsv(text) {
+  const lines = text.split('\n').filter(Boolean);
+  if (!lines.length) return [];
+  const header = lines[0].split(',').map(h => h.trim().toLowerCase().replace(/^"|"$/g, ''));
+  const tIdx = header.findIndex(h => OI_TIME_KEYS.includes(h));
+  const vIdx = header.findIndex(h => OI_VALUE_KEYS.includes(h));
+  if (tIdx < 0 || vIdx < 0) {
+    throw Error('metrics file has no recognisable open-interest columns; header was: ' + header.join(','));
+  }
+  const out = [];
+  for (let i = 1; i < lines.length; i++) {
+    const f = lines[i].split(',');
+    if (f.length <= Math.max(tIdx, vIdx)) continue;
+    let t = Number(f[tIdx]);
+    if (!Number.isFinite(t)) {
+      const parsed = Date.parse(String(f[tIdx]).trim().replace(' ', 'T') + 'Z');
+      if (!Number.isFinite(parsed)) continue;
+      t = parsed;
+    }
+    if (t > 1e14) t = Math.round(t / 1000);          // microseconds
+    const v = Number(f[vIdx]);
+    if (!Number.isFinite(v) || v <= 0) continue;
+    out.push({ time: t, oi: v });
+  }
+  out.sort((a, b) => a.time - b.time);
+  return out;
+}
+
+export async function fetchMetricsDay(symbol, date, { fetcher = fetch } = {}) {
+  const url = `https://data.binance.vision/data/futures/um/daily/metrics/${symbol}/${symbol}-metrics-${date}.zip`;
+  const r = await fetcher(url, { signal: AbortSignal.timeout(90000) });
+  if (r.status === 404) return null;
+  if (!r.ok) throw Error(`${symbol} metrics ${date}: HTTP ${r.status}`);
+  const buf = Buffer.from(await r.arrayBuffer());
+  const entries = unzipEntries(buf);
+  const csv = entries.find(e => e.name.toLowerCase().endsWith('.csv')) || entries[0];
+  if (!csv) throw Error(`${symbol} metrics ${date}: archive held no csv`);
+  return parseMetricsCsv(csv.data.toString('utf8'));
+}
+
+// Binance silently changed create_time from end-of-period to start-of-period on
+// 2026-06-25 and never documented it, so a point labelled T may describe the
+// interval ending at T or beginning at T. Treating the wrong one as known would
+// hand the model five minutes of the future. Only use a point for bars at least
+// one period later, which is safe under either convention.
+export const OI_SAFETY_MS = 5 * MINUTE;
+export const OI_LOOKBACK_MS = 30 * MINUTE;
+
+// For each bar, the log change in OI over the previous half hour, using only
+// points that were safely in the past at that bar's close.
+export function oiChangeSeries(bars, points, {
+  safety = OI_SAFETY_MS, lookback = OI_LOOKBACK_MS,
+} = {}) {
+  const out = new Array(bars.length).fill(null);
+  if (!points || points.length < 2) return out;
+  // usable[i] = newest point usable at bars[i]
+  let cursor = 0;
+  for (let i = 0; i < bars.length; i++) {
+    const asOf = bars[i].time + MINUTE - safety;
+    while (cursor + 1 < points.length && points[cursor + 1].time <= asOf) cursor++;
+    if (points[cursor].time > asOf) continue;                 // nothing usable yet
+    const now = points[cursor];
+    // find the newest point at or before (now.time - lookback)
+    let back = -1;
+    for (let j = cursor; j >= 0; j--) {
+      if (points[j].time <= now.time - lookback) { back = j; break; }
+    }
+    if (back < 0) continue;
+    const prev = points[back];
+    if (!(prev.oi > 0) || !(now.oi > 0)) continue;
+    // Stale data must not masquerade as a fresh reading.
+    if (now.time - prev.time > lookback * 3) continue;
+    out[i] = Math.log(now.oi / prev.oi);
+  }
+  return out;
+}
+
 // Binance sends either the raw event or a combined-stream envelope that wraps
 // it in `data`, depending on the path. Reading only one shape silently discards
 // every message while the socket still looks perfectly healthy.
@@ -320,6 +407,8 @@ export class Lab {
   }
 
   setOi(symbol, logChange) { if (valid(logChange)) this.oi.set(symbol, { v: logChange, t: Date.now() }); }
+
+  oiCoverage() { return [...this.oi.values()].filter(o => Date.now() - o.t < 35 * MINUTE).length; }
 
   oiFor(symbol) {
     const o = this.oi.get(symbol);
@@ -572,6 +661,65 @@ export async function selfTest() {
   // microsecond open times are normalised
   assert.equal(parseKlineCsv('1700000000000000,100,101,99,100.5,10,0,1000,50,6,600,0')[0].time, 1700000000000);
 
+  // Metrics parser: columns are found by header name, and a file whose
+  // open-interest column is absent must fail loudly rather than read whatever
+  // happens to sit in that position.
+  const metricsCsv = [
+    'create_time,symbol,sum_open_interest,sum_open_interest_value,count_toptrader_long_short_ratio,sum_toptrader_long_short_ratio,count_long_short_ratio,sum_taker_long_short_vol_ratio',
+    '1700000000000,BTCUSDT,1000,50000,1.1,1.2,1.3,1.4',
+    '1700000300000,BTCUSDT,1010,50500,1.1,1.2,1.3,1.4',
+    '1700000600000,BTCUSDT,0,0,1.1,1.2,1.3,1.4',
+  ].join('\n');
+  const mp = parseMetricsCsv(metricsCsv);
+  assert.equal(mp.length, 2, 'non-positive open interest rows must be dropped');
+  assert.deepEqual(mp[0], { time: 1700000000000, oi: 1000 });
+  // Reordered columns must still be read correctly, by name.
+  const reordered = ['sum_open_interest,create_time,symbol', '777,1700000000000,BTCUSDT'].join('\n');
+  assert.deepEqual(parseMetricsCsv(reordered), [{ time: 1700000000000, oi: 777 }]);
+  assert.throws(() => parseMetricsCsv('a,b,c\n1,2,3'), /no recognisable open-interest columns/);
+
+  // Look-ahead guard: a point labelled T must not be used by the bar that ends
+  // at T, because Binance changed whether T means the start or end of a period.
+  const oiBars = Array.from({ length: 40 }, (_, i) => ({
+    time: 1700000000000 + i * MINUTE, open: 100, high: 100.4, low: 99.6, close: 100,
+    quoteVolume: 100, takerBuyQuote: 60,
+  }));
+  const spike = [
+    { time: 1700000000000, oi: 1000 },
+    { time: 1700000000000 + 30 * MINUTE, oi: 2000 },   // OI doubles at +30m
+  ];
+  const series = oiChangeSeries(oiBars, spike);
+  // The bar closing exactly at the spike must not see it.
+  const spikeBarIdx = 29;                              // closes at +30m
+  assert.equal(series[spikeBarIdx], null, 'a bar must not see a point labelled at its own close');
+  assert.equal(series[30], null, 'nor the next bar, which is still inside the safety offset');
+  const later = series.slice(34).find(v => v !== null);
+  assert(later !== undefined && Math.abs(later - Math.log(2)) < 1e-9, 'the change must appear once safely past');
+  // No usable history yet means null, never a fabricated zero.
+  assert.equal(oiChangeSeries(oiBars, [spike[0]])[39], null);
+  // Stale points must not be presented as fresh.
+  assert.equal(oiChangeSeries(oiBars, [
+    { time: 1700000000000 - 10 * 60 * MINUTE, oi: 1000 },
+    { time: 1700000000000, oi: 1100 },
+  ])[39], null, 'a gap far beyond the lookback must be rejected');
+
+  // OI banding must actually split buckets, and the offline pipeline must use
+  // the series rather than ignoring it.
+  const withOiModel = new Model(), withoutOiModel = new Model();
+  const trend = Array.from({ length: 300 }, (_, i) => {
+    const b = 100 + Math.sin(i / 9) * 1.2 + i * 0.01;
+    return { time: 1700000000000 + i * MINUTE, open: b, high: b + 0.5, low: b - 0.5, close: b + 0.1, quoteVolume: 900, takerBuyQuote: 580 };
+  });
+  const rising = Array.from({ length: 60 }, (_, k) => ({ time: 1700000000000 + k * 5 * MINUTE, oi: 1000 * (1 + k * 0.01) }));
+  learnFromBars(withOiModel, trend, { signals: 0, labels: 0, gaps: 0, withOi: 0 }, oiChangeSeries(trend, rising));
+  learnFromBars(withoutOiModel, trend, { signals: 0, labels: 0, gaps: 0, withOi: 0 }, null);
+  const upKeys = Object.keys(withOiModel.stats()), noneKeys = Object.keys(withoutOiModel.stats());
+  assert(upKeys.some(k => k.endsWith('|up')), 'rising OI must produce an up band: ' + upKeys.join(' '));
+  assert(noneKeys.every(k => k.endsWith('|unknown')), 'without a series every band is unknown');
+
+  // metrics 404 means the symbol had no metrics that day, not an error
+  assert.equal(await fetchMetricsDay('NOPEUSDT', '2026-01-01', { fetcher: async () => ({ status: 404, ok: false }) }), null);
+
   // archiveDates: newest complete day is yesterday, ordered oldest first
   const dts = archiveDates(3, new Date('2026-03-10T00:00:00Z'));
   assert.deepEqual(dts, ['2026-03-07', '2026-03-08', '2026-03-09']);
@@ -620,7 +768,7 @@ export async function selfTest() {
     assert(key in shape.design, `design is missing ${key}`);
   }
 
-  console.log('EXPLOSION-LAB self-test PASS: window integrity, magnitude preserved, baseline-sized stop, costed labels, runner trail, short symmetry, conservative intrabar, multiplicity deflation, gate holds, dashboard wiring, zip and csv readers, causal offline pipeline');
+  console.log('EXPLOSION-LAB self-test PASS: window integrity, magnitude preserved, baseline-sized stop, costed labels, runner trail, short symmetry, conservative intrabar, multiplicity deflation, gate holds, dashboard wiring, zip and csv readers, causal offline pipeline, oi parsing and look-ahead guard');
 }
 
 // ---------------------------------------------------------------------------
@@ -714,12 +862,15 @@ export async function fetchDay(symbol, date, { fetcher = fetch } = {}) {
 
 // Walk one symbol's history through the same feature -> label pipeline the live
 // lab uses, with non-overlapping signals.
-export function learnFromBars(model, bars, counters = { signals: 0, labels: 0, gaps: 0 }) {
+export function learnFromBars(model, bars, counters = { signals: 0, labels: 0, gaps: 0, withOi: 0 }, oiSeries = null) {
   let i = WINDOW;
   while (i < bars.length) {
     const win = bars.slice(i - WINDOW, i);
-    const x = feature(win);
+    // The OI reading for the bar the window ends on, never a later one.
+    const oiChange = oiSeries ? oiSeries[i - 1] : null;
+    const x = feature(win, oiChange);
     if (!x) { counters.gaps++; i++; continue; }
+    if (x.oiBand !== 'unknown') counters.withOi = (counters.withOi || 0) + 1;
     counters.signals++;
     const entryBar = bars[i];
     const forward = [];
@@ -748,11 +899,13 @@ export async function runHistory({
   model = new Model(),
   log = (...a) => console.log(...a),
   fetcher = fetch,
+  useOi = process.env.LAB_USE_OI !== '0',
 } = {}) {
   const dates = archiveDates(days);
-  const counters = { signals: 0, labels: 0, gaps: 0 };
+  const counters = { signals: 0, labels: 0, gaps: 0, withOi: 0 };
   let files = 0, missing = 0, failed = 0, barsTotal = 0;
-  log(`LAB_HISTORY start days=${days} symbols=${symbols.length} range=${dates[0]}..${dates.at(-1)}`);
+  let oiFiles = 0, oiMissing = 0, oiFailed = 0, oiPoints = 0;
+  log(`LAB_HISTORY start days=${days} symbols=${symbols.length} oi=${useOi ? 'on' : 'off'} range=${dates[0]}..${dates.at(-1)}`);
 
   for (const symbol of symbols) {
     let bars = [];
@@ -768,18 +921,40 @@ export async function runHistory({
     bars.sort((a, b) => a.time - b.time);
     bars = bars.filter((b, k) => k === 0 || b.time !== bars[k - 1].time);   // dedupe
     barsTotal += bars.length;
-    learnFromBars(model, bars, counters);
-    log(`LAB_HISTORY ${symbol} bars=${bars.length} signals=${counters.signals} labels=${counters.labels}`);
+
+    let oiSeries = null;
+    if (useOi) {
+      let points = [];
+      for (const date of dates) {
+        try {
+          const day = await fetchMetricsDay(symbol, date, { fetcher });
+          if (!day) { oiMissing++; continue; }
+          oiFiles++;
+          points = points.concat(day);
+        } catch (e) { oiFailed++; log(`LAB_HISTORY oi warn ${symbol} ${date}: ${e.message}`); }
+      }
+      points.sort((a, b) => a.time - b.time);
+      points = points.filter((p, k) => k === 0 || p.time !== points[k - 1].time);
+      oiPoints += points.length;
+      if (points.length >= 2) oiSeries = oiChangeSeries(bars, points);
+    }
+
+    learnFromBars(model, bars, counters, oiSeries);
+    log(`LAB_HISTORY ${symbol} bars=${bars.length} oiPoints=${oiSeries ? 'yes' : 'no'} signals=${counters.signals} labels=${counters.labels} withOi=${counters.withOi}`);
   }
 
   const stats = model.stats();
   const eligible = Object.entries(stats).filter(([, v]) => v.eligible).map(([k]) => k);
   log('LAB_HISTORY done ' + JSON.stringify({
     files, missing, failed, bars: barsTotal, ...counters,
+    oi: { files: oiFiles, missing: oiMissing, failed: oiFailed, points: oiPoints },
     buckets: Object.keys(stats).length, eligible,
   }));
   log('LAB_HISTORY buckets ' + JSON.stringify(stats));
-  return { model, stats, eligible, counters, files, missing, failed, bars: barsTotal };
+  return {
+    model, stats, eligible, counters, files, missing, failed, bars: barsTotal,
+    oi: { files: oiFiles, missing: oiMissing, failed: oiFailed, points: oiPoints },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -886,10 +1061,19 @@ async function live() {
   const sockets = new Set();
   let symbols = [], lastMessage = 0, errors = 0, started = false;
   let seed = { state: 'off' };
+  const seedSymbols = (process.env.LAB_HISTORY_SYMBOLS || '').trim()
+    ? process.env.LAB_HISTORY_SYMBOLS.split(',').map(s => s.trim().toUpperCase()).filter(Boolean)
+    : DEFAULT_HISTORY_SYMBOLS;
+  const useLiveOi = process.env.LAB_USE_OI !== '0';
+  let oiPolls = 0, oiPollErrors = 0, oiLastAt = null;
 
   const snapshot = () => ({
     ...lab.stats(),
     seed,
+    oiFeed: {
+      enabled: useLiveOi, polls: oiPolls, errors: oiPollErrors,
+      lastAt: oiLastAt, coverage: lab.oiCoverage(), symbols: seedSymbols.length,
+    },
     market: {
       symbols: symbols.length,
       sockets: [...sockets].filter(s => s.readyState === WebSocket.OPEN).length,
@@ -944,15 +1128,59 @@ async function live() {
     });
   }
 
+  // Live OI, polled from the same free Binance endpoint the archive mirrors.
+  // The feed is narrowed to the seeded symbols below, so this stays tiny: at 20
+  // symbols it is 4 requests a minute against a 1000-per-5-minute limit.
+  async function pollOi(list) {
+    for (const symbol of list) {
+      try {
+        const url = 'https://fapi.binance.com/futures/data/openInterestHist'
+          + `?symbol=${symbol}&period=5m&limit=8`;
+        const r = await fetch(url, { signal: AbortSignal.timeout(20000) });
+        oiPolls++;
+        if (!r.ok) { oiPollErrors++; continue; }
+        const rows = await r.json();
+        if (!Array.isArray(rows) || rows.length < 2) continue;
+        const points = rows
+          .map(x => ({ time: Number(x.timestamp), oi: Number(x.sumOpenInterest) }))
+          .filter(p => Number.isFinite(p.time) && p.oi > 0)
+          .sort((a, b) => a.time - b.time);
+        if (points.length < 2) continue;
+        // Same safety offset as the archive path: the newest point may describe
+        // the period that is still closing, so step back one.
+        const usable = points.filter(p => Date.now() - p.time >= OI_SAFETY_MS);
+        if (usable.length < 2) continue;
+        const now = usable.at(-1);
+        const prev = [...usable].reverse().find(p => p.time <= now.time - OI_LOOKBACK_MS);
+        if (!prev) continue;
+        lab.setOi(symbol, Math.log(now.oi / prev.oi));
+        oiLastAt = new Date().toISOString();
+      } catch { oiPollErrors++; }
+      await new Promise(r => setTimeout(r, 150));      // gentle on the IP
+    }
+  }
+
   async function start() {
     try {
       const r = await fetch('https://fapi.binance.com/fapi/v1/exchangeInfo', { signal: AbortSignal.timeout(15000) });
       if (!r.ok) throw Error('exchangeInfo HTTP ' + r.status);
       const d = await r.json();
-      symbols = d.symbols
+      const tradable = d.symbols
         .filter(s => s.status === 'TRADING' && s.contractType === 'PERPETUAL' && s.quoteAsset === 'USDT')
         .map(s => s.symbol);
+      // Narrow to the seeded set. Without this the live side produces
+      // oiBand 'unknown' buckets that can never match the seeded ones, so
+      // everything the history taught us would sit unused.
+      const wanted = new Set(seedSymbols);
+      symbols = seedSymbols.length ? tradable.filter(s => wanted.has(s)) : tradable;
       if (!symbols.length) throw Error('no futures symbols');
+      if (seedSymbols.length) {
+        const absent = seedSymbols.filter(s => !tradable.includes(s));
+        console.log('LAB_UNIVERSE ' + JSON.stringify({
+          seeded: seedSymbols.length, live: symbols.length, notTradable: absent,
+        }));
+      }
+      if (useLiveOi) { pollOi(symbols); setInterval(() => pollOi(symbols), 5 * MINUTE); }
       // Stagger the opens: this IP already carries the live engine's sockets,
       // and Binance throttles connections per IP per minute.
       for (let i = 0; i < symbols.length; i += 80) {
