@@ -512,7 +512,10 @@ async function live() {
     () => console.log('EXPLOSION LAB — RESEARCH / PAPER ONLY — listening'));
 
   function connect(group) {
-    const url = 'wss://fstream.binance.com/stream?streams='
+    // The /market/stream path is required: the bare /stream path still accepts
+    // the handshake but never delivers a message, which looks like a healthy
+    // socket with a dead feed.
+    const url = 'wss://fstream.binance.com/market/stream?streams='
       + group.map(s => s.toLowerCase() + '@kline_1m').join('/');
     const ws = new WebSocket(url);
     sockets.add(ws);
@@ -550,7 +553,12 @@ async function live() {
         .filter(s => s.status === 'TRADING' && s.contractType === 'PERPETUAL' && s.quoteAsset === 'USDT')
         .map(s => s.symbol);
       if (!symbols.length) throw Error('no futures symbols');
-      for (let i = 0; i < symbols.length; i += 80) connect(symbols.slice(i, i + 80));
+      // Stagger the opens: this IP already carries the live engine's sockets,
+      // and Binance throttles connections per IP per minute.
+      for (let i = 0; i < symbols.length; i += 80) {
+        const group = symbols.slice(i, i + 80);
+        setTimeout(() => connect(group), (i / 80) * 350);
+      }
       started = true;
       console.log('LAB subscribed', symbols.length);
     } catch (e) {
