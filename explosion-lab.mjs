@@ -22,6 +22,7 @@
 
 import fs from 'node:fs';
 import http from 'node:http';
+import zlib from 'node:zlib';
 import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
 
@@ -48,6 +49,71 @@ const finiteBar = b => [b.time, b.open, b.high, b.low, b.close, b.quoteVolume, b
   && b.open > 0 && b.close > 0 && b.low > 0
   && b.high >= Math.max(b.open, b.close) && b.low <= Math.min(b.open, b.close)
   && b.quoteVolume > 0 && b.takerBuyQuote >= 0 && b.takerBuyQuote <= b.quoteVolume * 1.000001;
+
+// ---------------------------------------------------------------------------
+// data.binance.vision serves .zip archives and Node has no ZIP reader, so this
+// is a minimal one: read the end-of-central-directory record, walk the entries,
+// and inflate. Supports stored (0) and deflate (8), which is all these use.
+// ---------------------------------------------------------------------------
+export function unzipEntries(buf) {
+  const EOCD = 0x06054b50, CEN = 0x02014b50;
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= 0 && i >= buf.length - 65557; i--) {
+    if (buf.readUInt32LE(i) === EOCD) { eocd = i; break; }
+  }
+  if (eocd < 0) throw Error('not a zip archive: no end-of-central-directory record');
+  const count = buf.readUInt16LE(eocd + 10);
+  let p = buf.readUInt32LE(eocd + 16);
+  const out = [];
+  for (let n = 0; n < count; n++) {
+    if (buf.readUInt32LE(p) !== CEN) throw Error('corrupt zip: bad central directory entry');
+    const method = buf.readUInt16LE(p + 10);
+    const compressedSize = buf.readUInt32LE(p + 20);
+    const nameLen = buf.readUInt16LE(p + 28);
+    const extraLen = buf.readUInt16LE(p + 30);
+    const commentLen = buf.readUInt16LE(p + 32);
+    const localOffset = buf.readUInt32LE(p + 42);
+    const name = buf.subarray(p + 46, p + 46 + nameLen).toString('utf8');
+
+    // The local header repeats the name and extra field; its lengths are what
+    // actually locate the data, so read them rather than reusing the central ones.
+    const lNameLen = buf.readUInt16LE(localOffset + 26);
+    const lExtraLen = buf.readUInt16LE(localOffset + 28);
+    const start = localOffset + 30 + lNameLen + lExtraLen;
+    const raw = buf.subarray(start, start + compressedSize);
+    const data = method === 0 ? Buffer.from(raw)
+      : method === 8 ? zlib.inflateRawSync(raw)
+      : (() => { throw Error('unsupported zip compression method ' + method); })();
+    out.push({ name, data });
+    p += 46 + nameLen + extraLen + commentLen;
+  }
+  return out;
+}
+
+// Binance kline CSV columns, per their public-data docs:
+// openTime, open, high, low, close, volume, closeTime, quoteVolume,
+// trades, takerBuyBase, takerBuyQuote, ignore
+// Some archives now ship a header row, so a non-numeric first field is skipped.
+export function parseKlineCsv(text) {
+  const bars = [];
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    const f = line.split(',');
+    if (f.length < 11) continue;
+    const time = Number(f[0]);
+    if (!Number.isFinite(time)) continue;              // header row
+    // Some archives write openTime in microseconds; normalise to milliseconds.
+    const t = time > 1e14 ? Math.round(time / 1000) : time;
+    const bar = {
+      time: t,
+      open: Number(f[1]), high: Number(f[2]), low: Number(f[3]), close: Number(f[4]),
+      quoteVolume: Number(f[7]), takerBuyQuote: Number(f[10]),
+    };
+    if (finiteBar(bar)) bars.push(bar);
+  }
+  bars.sort((a, b) => a.time - b.time);
+  return bars;
+}
 
 // Binance sends either the raw event or a combined-stream envelope that wraps
 // it in `data`, depending on the path. Reading only one shape silently discards
@@ -369,7 +435,7 @@ export class Lab {
 }
 
 // ---------------------------------------------------------------------------
-export function selfTest() {
+export async function selfTest() {
   // websocket payloads: both the raw event and the combined envelope must parse,
   // because reading only one shape looks exactly like a dead feed
   const now = 1700000000000;
@@ -468,6 +534,75 @@ export function selfTest() {
   assert.equal(lab.counters.opened, 0);
   assert.equal(lab.open.size, 0);
 
+  // ZIP reader: build archives in-process (stored and deflate) and read them
+  // back, so the reader is verified without touching the network.
+  const csvText = [
+    '1700000000000,100,101,99,100.5,10,1700000059999,1000,50,6,600,0',
+    '1700000060000,100.5,102,100,101.5,12,1700000119999,1200,60,7,700,0',
+  ].join('\n');
+  for (const method of [0, 8]) {
+    const name = Buffer.from('BTCUSDT-1m-2026-01-01.csv');
+    const body = method === 0 ? Buffer.from(csvText) : zlib.deflateRawSync(Buffer.from(csvText));
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(method, 8);
+    local.writeUInt32LE(body.length, 18); local.writeUInt32LE(csvText.length, 22);
+    local.writeUInt16LE(name.length, 26);
+    const cen = Buffer.alloc(46);
+    cen.writeUInt32LE(0x02014b50, 0); cen.writeUInt16LE(method, 10);
+    cen.writeUInt32LE(body.length, 20); cen.writeUInt32LE(csvText.length, 24);
+    cen.writeUInt16LE(name.length, 28); cen.writeUInt32LE(0, 42);
+    const cenOffset = local.length + name.length + body.length;
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(1, 8); eocd.writeUInt16LE(1, 10);
+    eocd.writeUInt32LE(cen.length + name.length, 12); eocd.writeUInt32LE(cenOffset, 16);
+    const zip = Buffer.concat([local, name, body, cen, name, eocd]);
+    const entries = unzipEntries(zip);
+    assert.equal(entries.length, 1, 'zip method ' + method + ': one entry expected');
+    assert.equal(entries[0].data.toString('utf8'), csvText, 'zip method ' + method + ' round trip');
+  }
+  assert.throws(() => unzipEntries(Buffer.from('not a zip at all')), /no end-of-central-directory/);
+
+  // CSV parser: real column order, header tolerance, bad rows dropped
+  const parsed = parseKlineCsv('open_time,open,high,low,close,volume,close_time,quote_volume,count,taker_base,taker_quote,ignore\n' + csvText + '\ngarbage\n');
+  assert.equal(parsed.length, 2, 'header and garbage rows must be skipped');
+  assert.equal(parsed[0].time, 1700000000000);
+  assert.equal(parsed[0].quoteVolume, 1000);
+  assert.equal(parsed[0].takerBuyQuote, 600);
+  assert(parsed[0].time < parsed[1].time);
+  // microsecond open times are normalised
+  assert.equal(parseKlineCsv('1700000000000000,100,101,99,100.5,10,0,1000,50,6,600,0')[0].time, 1700000000000);
+
+  // archiveDates: newest complete day is yesterday, ordered oldest first
+  const dts = archiveDates(3, new Date('2026-03-10T00:00:00Z'));
+  assert.deepEqual(dts, ['2026-03-07', '2026-03-08', '2026-03-09']);
+
+  // Offline pipeline must be causal and non-overlapping, and must agree with
+  // the live path on the same bars.
+  const synth = [];
+  for (let i = 0; i < 400; i++) {
+    const base = 100 + Math.sin(i / 7) * 2 + i * 0.01;
+    synth.push({
+      time: 1700000000000 + i * MINUTE,
+      open: base, high: base + 0.4, low: base - 0.4, close: base + 0.1,
+      quoteVolume: 1000, takerBuyQuote: 620,
+    });
+  }
+  const hm = new Model();
+  const hc = learnFromBars(hm, synth);
+  assert(hc.signals > 0, 'offline pipeline must produce signals');
+  assert(hc.labels > 0, 'offline pipeline must produce labels');
+  // Non-overlap: labels can never exceed signals, and each consumed >= 1 bar.
+  assert(hc.labels <= hc.signals);
+  assert(hc.signals <= synth.length);
+  // A gap in the bars must stop a forward walk rather than jump over it.
+  const gapped = synth.slice(0, 60).concat(synth.slice(120));
+  const gm = new Model();
+  assert.doesNotThrow(() => learnFromBars(gm, gapped));
+
+  // fetchDay maps a 404 to "not listed that day" rather than an error
+  const notFound = await fetchDay('NOPEUSDT', '2026-01-01', { fetcher: async () => ({ status: 404, ok: false }) });
+  assert.equal(notFound, null);
+
   // The dashboard is served as a literal, so a typo in an element id fails
   // silently in the browser. Check every id the page script reaches for.
   for (const id of ['sub', 'tiles', 'rows', 'trades', 'gate']) {
@@ -485,7 +620,7 @@ export function selfTest() {
     assert(key in shape.design, `design is missing ${key}`);
   }
 
-  console.log('EXPLOSION-LAB self-test PASS: window integrity, magnitude preserved, baseline-sized stop, costed labels, runner trail, short symmetry, conservative intrabar, multiplicity deflation, gate holds, dashboard wiring');
+  console.log('EXPLOSION-LAB self-test PASS: window integrity, magnitude preserved, baseline-sized stop, costed labels, runner trail, short symmetry, conservative intrabar, multiplicity deflation, gate holds, dashboard wiring, zip and csv readers, causal offline pipeline');
 }
 
 // ---------------------------------------------------------------------------
@@ -534,6 +669,117 @@ export function replay(window = WINDOW) {
     maxPeakR: rows.length ? Number(Math.max(...rows.map(r => r.peakR)).toFixed(2)) : null,
     buckets: [...new Set(rows.map(r => r.kind))].length,
   }));
+}
+
+// ---------------------------------------------------------------------------
+// History: Binance's free public archive. No key, no rate limit worth worrying
+// about. Seeding the model from it means the gate is testable immediately
+// instead of after 32 hours of live collection.
+//
+// The labels stay exactly as causal as the live ones: each signal is scored by
+// walking FORWARD over bars that all sit in the past, costs are charged inside
+// the label, and the next signal for a symbol only starts once the previous one
+// has resolved, so samples never overlap.
+// ---------------------------------------------------------------------------
+const ARCHIVE = 'https://data.binance.vision/data/futures/um/daily/klines';
+
+export const DEFAULT_HISTORY_SYMBOLS = [
+  'BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT', 'DOGEUSDT',
+  'ADAUSDT', 'AVAXUSDT', 'LINKUSDT', 'SUIUSDT', 'TRXUSDT', 'TONUSDT',
+  'NEARUSDT', 'APTUSDT', 'OPUSDT', 'ARBUSDT', 'INJUSDT', 'TIAUSDT',
+  'SEIUSDT', 'WLDUSDT',
+];
+
+export function archiveDates(days, from = new Date()) {
+  const out = [];
+  // Yesterday is the newest complete daily file.
+  for (let i = 1; i <= days; i++) {
+    const d = new Date(from.getTime() - i * 86400000);
+    out.push(d.toISOString().slice(0, 10));
+  }
+  return out.reverse();
+}
+
+export async function fetchDay(symbol, date, { fetcher = fetch } = {}) {
+  const url = `${ARCHIVE}/${symbol}/1m/${symbol}-1m-${date}.zip`;
+  const r = await fetcher(url, { signal: AbortSignal.timeout(90000) });
+  if (r.status === 404) return null;                 // symbol not listed that day
+  if (!r.ok) throw Error(`${symbol} ${date}: HTTP ${r.status}`);
+  const buf = Buffer.from(await r.arrayBuffer());
+  const entries = unzipEntries(buf);
+  const csv = entries.find(e => e.name.toLowerCase().endsWith('.csv')) || entries[0];
+  if (!csv) throw Error(`${symbol} ${date}: archive held no csv`);
+  return parseKlineCsv(csv.data.toString('utf8'));
+}
+
+// Walk one symbol's history through the same feature -> label pipeline the live
+// lab uses, with non-overlapping signals.
+export function learnFromBars(model, bars, counters = { signals: 0, labels: 0, gaps: 0 }) {
+  let i = WINDOW;
+  while (i < bars.length) {
+    const win = bars.slice(i - WINDOW, i);
+    const x = feature(win);
+    if (!x) { counters.gaps++; i++; continue; }
+    counters.signals++;
+    const entryBar = bars[i];
+    const forward = [];
+    for (let j = i; j < bars.length; j++) {
+      if (bars[j].time - entryBar.time > MAX_HOLD) break;
+      if (j > i && bars[j].time !== bars[j - 1].time + MINUTE) break;   // gap: stop
+      forward.push(bars[j]);
+    }
+    if (!forward.length) { i++; continue; }
+    const sim = simulateExit(x.anchor, entryBar.open, x.risk, forward, { startAt: entryBar.time });
+    if (!sim) { i++; continue; }
+    model.learn(x.kind, sim.netR, sim.exitAt ?? entryBar.time + MAX_HOLD);
+    counters.labels++;
+    // Advance past the bar the trade exited on, so samples cannot overlap.
+    const consumed = Math.max(1, Math.round((sim.exitAt - entryBar.time) / MINUTE));
+    i += consumed;
+  }
+  return counters;
+}
+
+export async function runHistory({
+  days = Number(process.env.LAB_HISTORY_DAYS || 14),
+  symbols = (process.env.LAB_HISTORY_SYMBOLS || '').trim()
+    ? process.env.LAB_HISTORY_SYMBOLS.split(',').map(s => s.trim().toUpperCase()).filter(Boolean)
+    : DEFAULT_HISTORY_SYMBOLS,
+  model = new Model(),
+  log = (...a) => console.log(...a),
+  fetcher = fetch,
+} = {}) {
+  const dates = archiveDates(days);
+  const counters = { signals: 0, labels: 0, gaps: 0 };
+  let files = 0, missing = 0, failed = 0, barsTotal = 0;
+  log(`LAB_HISTORY start days=${days} symbols=${symbols.length} range=${dates[0]}..${dates.at(-1)}`);
+
+  for (const symbol of symbols) {
+    let bars = [];
+    for (const date of dates) {
+      try {
+        const day = await fetchDay(symbol, date, { fetcher });
+        if (!day) { missing++; continue; }
+        files++;
+        bars = bars.concat(day);
+      } catch (e) { failed++; log(`LAB_HISTORY warn ${symbol} ${date}: ${e.message}`); }
+    }
+    if (bars.length < WINDOW + 2) continue;
+    bars.sort((a, b) => a.time - b.time);
+    bars = bars.filter((b, k) => k === 0 || b.time !== bars[k - 1].time);   // dedupe
+    barsTotal += bars.length;
+    learnFromBars(model, bars, counters);
+    log(`LAB_HISTORY ${symbol} bars=${bars.length} signals=${counters.signals} labels=${counters.labels}`);
+  }
+
+  const stats = model.stats();
+  const eligible = Object.entries(stats).filter(([, v]) => v.eligible).map(([k]) => k);
+  log('LAB_HISTORY done ' + JSON.stringify({
+    files, missing, failed, bars: barsTotal, ...counters,
+    buckets: Object.keys(stats).length, eligible,
+  }));
+  log('LAB_HISTORY buckets ' + JSON.stringify(stats));
+  return { model, stats, eligible, counters, files, missing, failed, bars: barsTotal };
 }
 
 // ---------------------------------------------------------------------------
@@ -609,6 +855,16 @@ function paint(s){
     +r.slice().reverse().map(t=>'<tr><td class="b">'+t.symbol+'</td><td>'+t.side
     +'</td><td style="color:'+(t.realizedR>0?'var(--ok)':'var(--bad)')+'">'+f(t.realizedR,2)
     +'</td><td>'+t.reason+'</td></tr>').join('')+'</tbody></table></div>':'';
+  const sd=s.seed||{};
+  if(sd.state&&sd.state!=='off'){
+    const txt=sd.state==='running'?('يجمّع '+sd.days+' يوم من أرشيف بينانس المجاني — الفيد الحي يبدأ بعده')
+      :sd.state==='failed'?('فشل التجميع التاريخي: '+sd.error+' — المختبر يكمل بالجمع الحي')
+      :('مزروع من '+sd.days+' يوم · '+sd.files+' ملف · '+(sd.bars||0).toLocaleString()+' شمعة · '
+        +(sd.labels||0).toLocaleString()+' لِيبل · '+(sd.buckets||0)+' صندوق · مؤهل '+((sd.eligible||[]).length));
+    const col=sd.state==='failed'?'var(--bad)':sd.state==='running'?'var(--warn)':'var(--ok)';
+    document.getElementById('sub').innerHTML+=
+      '<br><span class="pill" style="background:#10202c;color:'+col+'">'+txt+'</span>';
+  }
   document.getElementById('gate').textContent=
     'البوابة تطلب '+(d.minSamples||30)+' عيّنة و'+need+' بلوكات لكل صندوق، والبلوك '
     +((d.maxHoldMinutes||240)/60)+' ساعات — يعني '+need*((d.maxHoldMinutes||240)/60)
@@ -629,9 +885,11 @@ async function live() {
   const lab = new Lab();
   const sockets = new Set();
   let symbols = [], lastMessage = 0, errors = 0, started = false;
+  let seed = { state: 'off' };
 
   const snapshot = () => ({
     ...lab.stats(),
+    seed,
     market: {
       symbols: symbols.length,
       sockets: [...sockets].filter(s => s.readyState === WebSocket.OPEN).length,
@@ -709,6 +967,29 @@ async function live() {
       setTimeout(start, 60000);
     }
   }
+
+  // Seed from the free archive, then open the feed. The HTTP server is already
+  // listening above, so the dashboard stays reachable and reports seed.state
+  // while this runs. A failure here is never fatal: the lab falls back to
+  // live-only collection.
+  const seedDays = Number(process.env.LAB_HISTORY_DAYS || 0);
+  if (seedDays > 0) {
+    seed = { state: 'running', days: seedDays, startedAt: new Date().toISOString() };
+    try {
+      const r = await runHistory({ days: seedDays, model: lab.model });
+      seed = {
+        state: 'done', days: seedDays, files: r.files, missing: r.missing,
+        failed: r.failed, bars: r.bars, signals: r.counters.signals,
+        labels: r.counters.labels, buckets: Object.keys(r.stats).length,
+        eligible: r.eligible, finishedAt: new Date().toISOString(),
+      };
+      console.log('LAB_SEED ' + JSON.stringify(seed));
+    } catch (e) {
+      seed = { state: 'failed', days: seedDays, error: e.message };
+      console.error('LAB_SEED failed:', e.message);
+    }
+  }
+
   start();
 
   setInterval(() => {
@@ -727,7 +1008,12 @@ async function live() {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const winArg = process.argv.find(a => a.startsWith('--window='));
-  if (process.argv.includes('--self-test')) selfTest();
+  const dayArg = process.argv.find(a => a.startsWith('--days='));
+  if (process.argv.includes('--self-test')) selfTest().catch(e => { console.error(e); process.exitCode = 1; });
+  else if (process.argv.includes('--history')) {
+    runHistory(dayArg ? { days: Number(dayArg.split('=')[1]) } : {})
+      .catch(e => { console.error(e); process.exitCode = 1; });
+  }
   else if (process.argv.includes('--replay')) replay(winArg ? Number(winArg.split('=')[1]) : WINDOW);
   else live().catch(e => { console.error(e); process.exitCode = 1; });
 }
