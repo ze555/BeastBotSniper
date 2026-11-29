@@ -1232,8 +1232,8 @@ border-radius:9px;padding:10px 13px;color:var(--dim);font-size:12.5px;margin-top
 <div class="grid" id="tiles"></div>
 <div id="bt"></div>
 <h2>المراكز الورقية</h2>
-<div class="wrap"><table><thead><tr><th class="b">الرمز</th><th>قيمة $</th><th>لو احتفظت $</th>
-<th>الوزن</th><th>نقد $</th><th>صفقات</th><th>رسوم $</th></tr></thead><tbody id="pos"></tbody></table></div>
+<div class="wrap"><table><thead><tr><th class="b">الرمز</th><th>الحالة</th><th>قيمة $</th><th>لو احتفظت $</th>
+<th>تعرّض %</th><th>نقد $</th><th>متوسط التكلفة</th><th>السعر</th><th>تخفيفات</th><th>محقّق $</th><th>غير محقّق $</th></tr></thead><tbody id="pos"></tbody></table></div>
 <div id="trades"></div>
 <div class="note" id="rule"></div>
 <script>
@@ -1255,9 +1255,15 @@ function paint(s){
     '<div class="card"><div class="k">'+k+'</div><div class="v" style="color:'+
     ((i===1||i===3)?col(i===1?s.returnPct:s.vsHoldPct):'var(--ink)')+'">'+v+'</div></div>').join('');
   document.getElementById('pos').innerHTML=(s.positions||[]).map(p=>
-    '<tr><td class="b">'+p.symbol+'</td><td>'+f(p.equityUsd)+'</td><td>'+f(p.holdUsd)
-    +'</td><td>'+f(p.weight,3)+'</td><td>'+f(p.usd)+'</td><td>'+p.trades+'</td><td>'+f(p.fees)+'</td></tr>').join('')
-    ||'<tr><td colspan="7" style="color:var(--dim);text-align:center">ينتظر أول شمعة</td></tr>';
+    '<tr><td class="b">'+p.symbol+'</td>'
+    +'<td style="font-size:11px;color:'+(p.state&&p.state[0]==='D'?'var(--warn)':'var(--ok)')+'">'
+    +(p.state&&p.state[0]==='D'?'مخفَّف':'نشط')+'</td>'
+    +'<td>'+f(p.equityUsd)+'</td><td>'+f(p.holdUsd)+'</td>'
+    +'<td>'+f(p.exposurePct,1)+'</td><td>'+f(p.usd)+'</td>'
+    +'<td>'+f(p.avgCost,4)+'</td><td>'+f(p.price,4)+'</td><td>'+(p.cuts||0)+'</td>'
+    +'<td style="color:'+col(p.realisedUsd)+'">'+f(p.realisedUsd)+'</td>'
+    +'<td style="color:'+col(p.unrealisedUsd)+'">'+f(p.unrealisedUsd)+'</td></tr>').join('')
+    ||'<tr><td colspan="11" style="color:var(--dim);text-align:center">ينتظر أول شمعة</td></tr>';
   const r=s.recent||[];
   document.getElementById('trades').innerHTML=r.length?
     '<h2>آخر الصفقات الورقية</h2><div class="wrap"><table><thead><tr><th class="b">الوقت</th><th class="b">الرمز</th><th>الجهة</th><th>$</th><th>السعر</th></tr></thead><tbody>'
