@@ -41,7 +41,125 @@ const GRID_STEP = Number(process.env.ROT_GRID_STEP || 0.03);
 const GRID_SLICE = Number(process.env.ROT_GRID_SLICE || 0.1);
 const MIN_TRADE_USD = Number(process.env.ROT_MIN_TRADE || 5);
 
+const MAX_WEIGHT = Number(process.env.ROT_MAX_WEIGHT || 0.15);   // cap per symbol
+const VOL_LOOKBACK = Number(process.env.ROT_VOL_LOOKBACK || 1440 * 7);
+
 const valid = x => Number.isFinite(x);
+
+// ---------------------------------------------------------------------------
+// Round-trip accounting. A rebalance is not a trade with a result, so a "win
+// rate" over rebalances is meaningless. Sells are matched against earlier buys
+// FIFO, which gives every closed lot a real profit or loss and makes win rate,
+// expectancy and profit factor honest numbers.
+// ---------------------------------------------------------------------------
+export class RoundTrips {
+  constructor() { this.lots = []; this.closed = []; }
+
+  buy(qty, price, fee = 0) {
+    if (!(qty > 0) || !(price > 0)) return;
+    this.lots.push({ qty, price, cost: qty * price + fee });
+  }
+
+  // Returns the realised profit in quote currency for the quantity sold.
+  sell(qty, price, fee = 0) {
+    if (!(qty > 0) || !(price > 0)) return 0;
+    let remaining = qty, proceedsAll = qty * price - fee, realised = 0;
+    while (remaining > 1e-18 && this.lots.length) {
+      const lot = this.lots[0];
+      const take = Math.min(lot.qty, remaining);
+      const costPart = (lot.cost / lot.qty) * take;
+      const proceedsPart = (proceedsAll / qty) * take;
+      const pnl = proceedsPart - costPart;
+      realised += pnl;
+      this.closed.push({ qty: take, buyPrice: lot.price, sellPrice: price, pnl });
+      lot.qty -= take; lot.cost -= costPart;
+      if (lot.qty <= 1e-18) this.lots.shift();
+      remaining -= take;
+    }
+    if (this.closed.length > 5000) this.closed.splice(0, this.closed.length - 5000);
+    return realised;
+  }
+
+  openQty() { return this.lots.reduce((s, l) => s + l.qty, 0); }
+
+  stats() {
+    const n = this.closed.length;
+    if (!n) {
+      return {
+        roundTrips: 0, winRate: null, wins: 0, losses: 0,
+        avgWinUsd: null, avgLossUsd: null, expectancyUsd: null,
+        profitFactor: null, realisedUsd: 0, openLots: this.lots.length,
+      };
+    }
+    const wins = this.closed.filter(c => c.pnl > 0);
+    const losses = this.closed.filter(c => c.pnl <= 0);
+    const gw = wins.reduce((s, c) => s + c.pnl, 0);
+    const gl = -losses.reduce((s, c) => s + c.pnl, 0);
+    const realised = gw - gl;
+    return {
+      roundTrips: n,
+      winRate: r4(wins.length / n),
+      wins: wins.length, losses: losses.length,
+      avgWinUsd: wins.length ? r4(gw / wins.length) : null,
+      avgLossUsd: losses.length ? r4(gl / losses.length) : null,
+      // Expectancy: what one average closed trip earns, the number that
+      // actually decides whether repeating the rule compounds or bleeds.
+      expectancyUsd: r4(realised / n),
+      profitFactor: gl > 0 ? r4(gw / gl) : null,
+      realisedUsd: r2(realised),
+      openLots: this.lots.length,
+    };
+  }
+}
+
+// Realised volatility of log returns per bar, used to size by risk.
+export function realisedVol(bars, lookback = VOL_LOOKBACK) {
+  if (!bars || bars.length < 30) return null;
+  const slice = bars.slice(-Math.min(lookback, bars.length));
+  const rets = [];
+  for (let i = 1; i < slice.length; i++) {
+    const a = slice[i - 1].close, b = slice[i].close;
+    if (a > 0 && b > 0) rets.push(Math.log(b / a));
+  }
+  if (rets.length < 20) return null;
+  const m = rets.reduce((s, x) => s + x, 0) / rets.length;
+  const v = rets.reduce((s, x) => s + (x - m) ** 2, 0) / (rets.length - 1);
+  const sd = Math.sqrt(v);
+  return sd > 0 ? sd : null;
+}
+
+// Allocate inversely to volatility so each symbol contributes equal risk,
+// then cap any single symbol and redistribute what the cap removes.
+export function riskWeights(vols, { maxWeight = MAX_WEIGHT } = {}) {
+  const names = Object.keys(vols).filter(k => vols[k] > 0);
+  if (!names.length) return {};
+  // Any cap at or below 1/n forces every weight to 1/n, which is equal
+  // weighting -- the opposite of sizing by risk -- and the old code returned
+  // that silently. Such a cap is not a constraint, so drop it entirely and let
+  // risk parity stand.
+  if (maxWeight <= 1 / names.length + 1e-12) maxWeight = 1;
+  let w = {};
+  let total = 0;
+  for (const n of names) { w[n] = 1 / vols[n]; total += w[n]; }
+  for (const n of names) w[n] /= total;
+
+  // Iteratively cap and redistribute; terminates because each pass fixes at
+  // least one symbol at the cap.
+  for (let pass = 0; pass < names.length; pass++) {
+    const over = names.filter(n => w[n] > maxWeight + 1e-12);
+    if (!over.length) break;
+    let freed = 0;
+    for (const n of over) { freed += w[n] - maxWeight; w[n] = maxWeight; }
+    const under = names.filter(n => w[n] < maxWeight - 1e-12);
+    if (!under.length) break;
+    const pool = under.reduce((s, n) => s + w[n], 0);
+    if (pool <= 0) break;
+    for (const n of under) w[n] += freed * (w[n] / pool);
+  }
+  const sum = names.reduce((s, n) => s + w[n], 0);
+  for (const n of names) w[n] = r4(w[n] / sum);
+  return w;
+}
 const r4 = x => (valid(x) ? Number(x.toFixed(4)) : null);
 const r2 = x => (valid(x) ? Number(x.toFixed(2)) : null);
 
@@ -59,9 +177,10 @@ export function runRebalance(bars, {
   let usd = startUsd * (1 - targetW);
   let coin = (startUsd * targetW) / p0;
   let fees = startUsd * targetW * fee;
-  usd -= 0;                                   // entry fee taken from the coin leg
   coin -= (startUsd * targetW * fee) / p0;
   let trades = 1, turnover = startUsd * targetW;
+  const rt = new RoundTrips();
+  rt.buy(coin, p0, startUsd * targetW * fee);
 
   const equityAt = price => usd + coin * price;
   let peak = equityAt(p0), maxDd = 0;
@@ -93,10 +212,12 @@ export function runRebalance(bars, {
     if (delta > 0) {
       const bought = (size * (1 - fee)) / next;
       coin += bought; usd -= size;
+      rt.buy(bought, next, size * fee);
     } else {
       const sold = size / next;
       if (sold > coin) continue;
       coin -= sold; usd += size * (1 - fee);
+      rt.sell(sold, next, size * fee);
     }
     fees += size * fee;
     turnover += size;
@@ -120,6 +241,8 @@ export function runRebalance(bars, {
     trades, feesPaid: r2(fees), turnoverUsd: r2(turnover),
     coinEnd: r4(coin), usdEnd: r2(usd),
     priceChangePct: r4((last / p0 - 1) * 100),
+    volPerBar: r4(realisedVol(bars) ?? NaN),
+    roundTrip: rt.stats(),
     curve: curve.slice(-400),
   };
 }
@@ -138,6 +261,7 @@ export function runGrid(bars, {
   const stake = startUsd * slice;
   let usd = startUsd, coin = 0, fees = 0, trades = 0, turnover = 0;
   let anchor = p0;                                   // last fill reference
+  const rt = new RoundTrips();
 
   const equityAt = price => usd + coin * price;
   let peak = startUsd, maxDd = 0;
@@ -156,8 +280,10 @@ export function runGrid(bars, {
     const drop = close / anchor - 1;
     if (drop <= -step && usd >= Math.max(minTradeUsd, stake)) {
       const size = Math.min(stake, usd);
-      coin += (size * (1 - fee)) / next;
+      const bought = (size * (1 - fee)) / next;
+      coin += bought;
       usd -= size; fees += size * fee; turnover += size; trades++;
+      rt.buy(bought, next, size * fee);
       anchor = next;
       continue;
     }
@@ -167,6 +293,7 @@ export function runGrid(bars, {
       if (size >= minTradeUsd) {
         coin -= sellCoin; usd += size * (1 - fee);
         fees += size * fee; turnover += size; trades++;
+        rt.sell(sellCoin, next, size * fee);
         anchor = next;
       }
     }
@@ -185,6 +312,8 @@ export function runGrid(bars, {
     trades, feesPaid: r2(fees), turnoverUsd: r2(turnover),
     coinEnd: r4(coin), usdEnd: r2(usd),
     priceChangePct: r4((last / p0 - 1) * 100),
+    volPerBar: r4(realisedVol(bars) ?? NaN),
+    roundTrip: rt.stats(),
     curve: curve.slice(-400),
   };
 }
@@ -247,6 +376,60 @@ export async function backtest({
     log(`ROT ${symbol} bars=${bars.length} price=${w.priceChangePct}% rebal=${w.returnPct}% hold=${w.holdReturnPct}% vsHold=${w.vsHoldPct}% trades=${w.trades} fees=${w.feesPaid}`);
   }
 
+  // Portfolio view: the per-symbol runs above each start from the full balance,
+  // which answers "what if I put everything in this one coin". A real book
+  // splits the money, so this compares two ways of splitting it -- equal
+  // dollars against equal risk -- on the same bars, fees included.
+  const portfolio = {};
+  {
+    const names = Object.keys(perSymbol);
+    const vols = {};
+    for (const n of names) {
+      const v = perSymbol[n].whole.rebalance?.volPerBar;
+      if (valid(v) && v > 0) vols[n] = v;
+    }
+    const rw = riskWeights(vols);
+    const equalW = {};
+    for (const n of names) equalW[n] = 1 / names.length;
+
+    for (const [label, weights] of [['equalDollars', equalW], ['riskParity', rw]]) {
+      let total = 0, holdTotal = 0, feeTotal = 0, tripWins = 0, tripCount = 0, realised = 0;
+      const perPeriodTotals = Array.from({ length: split }, () => ({ eq: 0, hold: 0 }));
+      for (const n of names) {
+        const w = weights[n];
+        if (!valid(w) || w <= 0) continue;
+        const res = perSymbol[n].whole.rebalance;
+        if (!res) continue;
+        const alloc = START_USD * w;
+        total += alloc * (1 + res.returnPct / 100);
+        holdTotal += alloc * (1 + res.holdReturnPct / 100);
+        feeTotal += res.feesPaid * w * (names.length);
+        if (res.roundTrip && res.roundTrip.roundTrips) {
+          tripCount += res.roundTrip.roundTrips;
+          tripWins += res.roundTrip.wins;
+          realised += res.roundTrip.realisedUsd * w * names.length;
+        }
+        perSymbol[n].periods.forEach((pp, k) => {
+          if (valid(pp.rebalanceReturnPct)) perPeriodTotals[k].eq += alloc * (1 + pp.rebalanceReturnPct / 100);
+          if (valid(pp.holdReturnPct)) perPeriodTotals[k].hold += alloc * (1 + pp.holdReturnPct / 100);
+        });
+      }
+      portfolio[label] = {
+        finalUsd: r2(total),
+        returnPct: r4((total / START_USD - 1) * 100),
+        holdUsd: r2(holdTotal),
+        holdReturnPct: r4((holdTotal / START_USD - 1) * 100),
+        vsHoldPoints: r4((total / START_USD - 1) * 100 - (holdTotal / START_USD - 1) * 100),
+        roundTrips: tripCount,
+        winRate: tripCount ? r4(tripWins / tripCount) : null,
+        perPeriodReturnPct: perPeriodTotals.map(x => r4((x.eq / START_USD - 1) * 100)),
+        perPeriodHoldPct: perPeriodTotals.map(x => r4((x.hold / START_USD - 1) * 100)),
+        weights: label === 'riskParity' ? rw : null,
+      };
+    }
+    log('ROT_PORTFOLIO ' + JSON.stringify(portfolio));
+  }
+
   // Aggregate honestly: how often does the rule beat holding, and beat cash?
   const names = Object.keys(perSymbol);
   const summary = {};
@@ -279,25 +462,72 @@ export async function backtest({
     };
   }
   log('ROT_BACKTEST summary ' + JSON.stringify(summary));
+  // Round-trip view across all symbols: the win rate and expectancy he asked
+  // for, over closed trips rather than rebalance count.
+  {
+    const trips = Object.keys(perSymbol).map(n => perSymbol[n].whole.rebalance?.roundTrip).filter(Boolean);
+    const totalTrips = trips.reduce((s2, t) => s2 + t.roundTrips, 0);
+    const totalWins = trips.reduce((s2, t) => s2 + t.wins, 0);
+    const realisedSum = trips.reduce((s2, t) => s2 + (t.realisedUsd || 0), 0);
+    log('ROT_ROUNDTRIPS ' + JSON.stringify({
+      symbols: trips.length, roundTrips: totalTrips,
+      winRate: totalTrips ? r4(totalWins / totalTrips) : null,
+      expectancyUsdPerTrip: totalTrips ? r4(realisedSum / totalTrips) : null,
+      realisedUsdSumAcrossSymbols: r2(realisedSum),
+      note: 'each symbol was run with the full balance, so the dollar sums are per-symbol-at-full-size, not a portfolio result; see ROT_PORTFOLIO for that',
+    }));
+  }
   log('ROT_BACKTEST files ' + JSON.stringify({ files, missing, failed, symbols: names.length }));
-  return { perSymbol, summary, files, missing, failed, days, split };
+  return { perSymbol, summary, portfolio, files, missing, failed, days, split };
 }
 
 // ---------------------------------------------------------------------------
 // Live paper book. One rule, one symbol set, no orders anywhere.
 // ---------------------------------------------------------------------------
 export class PaperBook {
-  constructor({ startUsd = START_USD, symbols = [], fee = FEE, targetW = TARGET_W, band = BAND } = {}) {
+  constructor({ startUsd = START_USD, symbols = [], fee = FEE, targetW = TARGET_W, band = BAND, weights = null } = {}) {
     this.fee = fee; this.targetW = targetW; this.band = band;
     this.startUsd = startUsd;
     this.perSymbol = new Map();
+    this.weights = weights;
+    // Equal allocation only until volatility is known; setWeights reallocates
+    // the untraded remainder by risk once there are enough bars to measure it.
     const each = symbols.length ? startUsd / symbols.length : startUsd;
     for (const s of symbols) {
       this.perSymbol.set(s, {
-        usd: each, coin: 0, entry: null, last: null, trades: 0, fees: 0, turnover: 0, pending: null,
+        usd: weights && weights[s] ? startUsd * weights[s] : each,
+        alloc: weights && weights[s] ? startUsd * weights[s] : each,
+        coin: 0, entry: null, last: null, trades: 0, fees: 0, turnover: 0,
+        pending: null, bars: [], rt: new RoundTrips(),
       });
     }
     this.log = [];
+    this.weighted = !!weights;
+  }
+
+  // Size by risk: once each symbol has enough history, reallocate the book so
+  // every symbol contributes equal volatility rather than equal dollars.
+  applyRiskWeights() {
+    const vols = {};
+    for (const [s, b] of this.perSymbol) {
+      const v = realisedVol(b.bars);
+      if (v) vols[s] = v;
+    }
+    if (Object.keys(vols).length < this.perSymbol.size) return false;
+    const w = riskWeights(vols);
+    const equity = [...this.perSymbol.values()]
+      .reduce((sum, b) => sum + b.usd + b.coin * (b.last || 0), 0);
+    if (!(equity > 0)) return false;
+    for (const [s, b] of this.perSymbol) {
+      b.alloc = equity * (w[s] ?? 0);
+      b.targetAlloc = b.alloc;
+      b.vol = r4(vols[s]);
+      b.riskWeight = w[s] ?? 0;
+    }
+    this.weights = w;
+    this.weighted = true;
+    console.log('ROT_WEIGHTS ' + JSON.stringify(w));
+    return true;
   }
 
   // Decide on a closed bar, execute on the next tick for that symbol, so no
@@ -307,6 +537,9 @@ export class PaperBook {
     if (!b || !(bar.close > 0)) return;
     b.last = bar.close;
     if (b.entry === null) b.entry = bar.close;
+    b.bars.push({ close: bar.close });
+    if (b.bars.length > VOL_LOOKBACK) b.bars.shift();
+    if (!this.weighted && b.bars.length >= 60) this.applyRiskWeights();
 
     if (b.pending !== null) {
       this.execute(symbol, b, bar.open > 0 ? bar.open : bar.close);
@@ -329,8 +562,10 @@ export class PaperBook {
     if (delta > 0) {
       const spend = Math.min(size, b.usd);
       if (spend < MIN_TRADE_USD) return;
-      b.coin += (spend * (1 - this.fee)) / price;
+      const bought = (spend * (1 - this.fee)) / price;
+      b.coin += bought;
       b.usd -= spend; b.fees += spend * this.fee; b.turnover += spend; b.trades++;
+      b.rt.buy(bought, price, spend * this.fee);
       this.note(symbol, 'BUY', spend, price);
     } else {
       const sellCoin = Math.min(size / price, b.coin);
@@ -338,6 +573,7 @@ export class PaperBook {
       if (proceeds < MIN_TRADE_USD) return;
       b.coin -= sellCoin; b.usd += proceeds * (1 - this.fee);
       b.fees += proceeds * this.fee; b.turnover += proceeds; b.trades++;
+      b.rt.sell(sellCoin, price, proceeds * this.fee);
       this.note(symbol, 'SELL', proceeds, price);
     }
   }
@@ -348,18 +584,23 @@ export class PaperBook {
   }
 
   stats() {
-    const rows = [];
+    const rows = [], allTrips = [];
     let equity = 0, fees = 0, trades = 0, turnover = 0;
     for (const [symbol, b] of this.perSymbol) {
       const price = b.last || 0;
       const eq = b.usd + b.coin * price;
       equity += eq; fees += b.fees; trades += b.trades; turnover += b.turnover;
+      const rtStats = b.rt.stats();
       rows.push({
         symbol, equityUsd: r2(eq), usd: r2(b.usd), coin: r4(b.coin), price: r4(price),
         weight: price > 0 && eq > 0 ? r4((b.coin * price) / eq) : null,
-        holdUsd: b.entry && price ? r2((this.startUsd / this.perSymbol.size) * (price / b.entry)) : null,
+        riskWeight: b.riskWeight ?? null, volPerBar: b.vol ?? null,
+        holdUsd: b.entry && price ? r2((b.alloc ?? (this.startUsd / this.perSymbol.size)) * (price / b.entry)) : null,
         trades: b.trades, fees: r2(b.fees),
+        roundTrips: rtStats.roundTrips, winRate: rtStats.winRate,
+        expectancyUsd: rtStats.expectancyUsd, realisedUsd: rtStats.realisedUsd,
       });
+      allTrips.push(...b.rt.closed);
     }
     rows.sort((a, b) => (b.equityUsd ?? 0) - (a.equityUsd ?? 0));
     const holdTotal = rows.reduce((s, r) => s + (r.holdUsd ?? 0), 0);
@@ -376,6 +617,15 @@ export class PaperBook {
         : null,
       feesPaid: r2(fees), trades, turnoverUsd: r2(turnover),
       fee: this.fee, targetW: this.targetW, band: this.band,
+      sizing: this.weighted ? 'risk parity (inverse volatility, capped)' : 'equal dollars (warming up)',
+      maxWeight: MAX_WEIGHT,
+      riskWeights: this.weights,
+      // Win and success rates over CLOSED round trips, not over rebalances.
+      book: (() => {
+        const agg = new RoundTrips();
+        agg.closed = allTrips;
+        return agg.stats();
+      })(),
       positions: rows,
       recent: this.log.slice(-25).reverse(),
     };
@@ -409,6 +659,78 @@ export function selfTest() {
   // holding once the swings are wide enough to clear the fees.
   const osc = runRebalance(mk(Array.from({ length: 2000 }, (_, i) => 100 * (1 + 0.25 * Math.sin(i / 40)))));
   assert(osc.vsHoldPct > 0, 'a ranging path must beat holding');
+
+  // FIFO round trips: a win rate is only meaningful if the matching is right.
+  {
+    const rt = new RoundTrips();
+    rt.buy(1, 100);            // first lot cheap
+    rt.buy(1, 200);            // second lot expensive
+    const got = rt.sell(1, 150);
+    // FIFO must close the 100 lot first, so this is a 50 profit, not a 50 loss.
+    assert(Math.abs(got - 50) < 1e-9, 'FIFO must consume the oldest lot first: ' + got);
+    assert.equal(rt.stats().roundTrips, 1);
+    assert.equal(rt.stats().winRate, 1);
+    assert(Math.abs(rt.openQty() - 1) < 1e-9, 'one lot must remain open');
+    const got2 = rt.sell(1, 150);
+    assert(Math.abs(got2 + 50) < 1e-9, 'the expensive lot must realise a 50 loss');
+    const st = rt.stats();
+    assert.equal(st.roundTrips, 2);
+    assert.equal(st.winRate, 0.5);
+    assert.equal(st.wins, 1); assert.equal(st.losses, 1);
+    assert(Math.abs(st.expectancyUsd) < 1e-9, 'a 50 win and a 50 loss must net to zero expectancy');
+    assert(Math.abs(st.profitFactor - 1) < 1e-9);
+    // A partial sell must split a lot proportionally, not drop it.
+    const rt2 = new RoundTrips();
+    rt2.buy(2, 100);
+    rt2.sell(0.5, 120);
+    assert(Math.abs(rt2.openQty() - 1.5) < 1e-9, 'the remainder of a split lot must stay open');
+    assert(Math.abs(rt2.stats().realisedUsd - 10) < 1e-9);
+    // Fees must reduce the realised result.
+    const rt3 = new RoundTrips();
+    rt3.buy(1, 100, 1); rt3.sell(1, 100, 1);
+    assert(rt3.stats().realisedUsd < 0, 'a flat round trip with fees must be a loss');
+    // Selling with nothing open must not fabricate a trip.
+    assert.equal(new RoundTrips().sell(1, 100), 0);
+    assert.equal(new RoundTrips().stats().roundTrips, 0);
+    assert.equal(new RoundTrips().stats().winRate, null, 'no trips means no win rate, not 0%');
+  }
+
+  // Risk sizing: the quiet symbol must get more money than the wild one, and
+  // after weighting each symbol's risk contribution must be about equal.
+  {
+    const vols = { CALM: 0.001, MID: 0.002, WILD: 0.004 };
+    const w = riskWeights(vols, { maxWeight: 1 });
+    assert(w.CALM > w.MID && w.MID > w.WILD, 'lower volatility must receive more weight');
+    const contrib = Object.keys(vols).map(k => w[k] * vols[k]);
+    const spread = Math.max(...contrib) - Math.min(...contrib);
+    assert(spread < 1e-6, 'risk contributions must be equal: ' + JSON.stringify(contrib));
+    assert(Math.abs(Object.values(w).reduce((a, b) => a + b, 0) - 1) < 1e-6, 'weights must sum to one');
+    // The cap must bind and the freed weight must be redistributed, not lost.
+    const capped = riskWeights({ A: 0.001, B: 0.05, C: 0.05 }, { maxWeight: 0.5 });
+    assert(capped.A <= 0.5 + 1e-9, 'the cap must bind');
+    assert(Math.abs(Object.values(capped).reduce((a, b) => a + b, 0) - 1) < 1e-6, 'capped weights must still sum to one');
+    // A symbol with no measurable volatility must simply be left out.
+    assert.equal(riskWeights({ A: 0.001, B: 0 }).B, undefined);
+    // An infeasible cap must not silently flatten the weighting. With two
+    // symbols a 15% cap cannot sum to one, and the earlier implementation
+    // returned 50/50, discarding a 13x volatility difference.
+    const two = riskWeights({ CALM: 0.0003, WILD: 0.0039 }, { maxWeight: 0.15 });
+    assert(two.CALM > two.WILD, 'an infeasible cap must not equalise the weights: ' + JSON.stringify(two));
+    assert(Math.abs(two.CALM + two.WILD - 1) < 1e-6);
+    // With enough symbols the cap is feasible and must bind.
+    const many = {};
+    for (let i = 0; i < 20; i++) many['S' + i] = i === 0 ? 0.00001 : 0.003;
+    const mw = riskWeights(many, { maxWeight: 0.15 });
+    assert(mw.S0 <= 0.15 + 1e-9, 'a feasible cap must bind: ' + mw.S0);
+  }
+
+  // Volatility measurement must rank a wild path above a calm one.
+  {
+    const calm = mk(Array.from({ length: 400 }, (_, i) => 100 + Math.sin(i / 10) * 0.2));
+    const wild = mk(Array.from({ length: 400 }, (_, i) => 100 + Math.sin(i / 10) * 20));
+    assert(realisedVol(wild) > realisedVol(calm), 'the wild path must measure as more volatile');
+    assert.equal(realisedVol(mk([100, 100])), null, 'too little history must return null, not zero');
+  }
 
   // A collapse must never be dressed up as a win. When holding goes to near
   // zero, a RATIO against it explodes; the figure must stay in percentage
@@ -454,7 +776,7 @@ export function selfTest() {
   assert(Math.abs(a.weight - TARGET_W) <= BAND + 0.02, 'weight must sit near the target');
   assert(st.positions.find(r => r.symbol === 'BBBUSDT').trades === 0, 'an unfed symbol must not trade');
 
-  console.log('ROTATION-LAB self-test PASS: no free money on a flat path, trails a rally, beats a decline, harvests a range, fees charged and scaled, next-open causality, grid accumulates, no leverage or shorting, a collapse reads as a loss, paper book has no order path');
+  console.log('ROTATION-LAB self-test PASS: no free money on a flat path, trails a rally, beats a decline, harvests a range, fees charged and scaled, next-open causality, grid accumulates, no leverage or shorting, a collapse reads as a loss, FIFO round trips, equal risk contributions, paper book has no order path');
 }
 
 // ---------------------------------------------------------------------------
@@ -501,9 +823,14 @@ function paint(s){
   document.getElementById('sub').innerHTML=
     '<span class="pill" style="background:#10202c;color:var(--acc)">'+(s.mode||'')+'</span> '
     +(s.engine||'')+' · رصيد البداية $'+(s.startUsd||0);
+  const bk=s.book||{};
   const t=[['القيمة الحالية','$'+f(s.equityUsd)],['العائد %',f(s.returnPct,2)],
     ['لو احتفظت $',f(s.holdUsd)],['مقابل الاحتفاظ (نقاط)',f(s.vsHoldPct,2)],
-    ['صفقات',s.trades||0],['رسوم مدفوعة $',f(s.feesPaid)]];
+    ['صفقات مغلقة',bk.roundTrips||0],
+    ['نسبة الفوز %',bk.winRate===null||bk.winRate===undefined?'—':(bk.winRate*100).toFixed(1)],
+    ['توقّع الصفقة $',f(bk.expectancyUsd,3)],
+    ['عامل الربح',f(bk.profitFactor,2)],
+    ['محقّق $',f(bk.realisedUsd)],['رسوم مدفوعة $',f(s.feesPaid)]];
   document.getElementById('tiles').innerHTML=t.map(([k,v],i)=>
     '<div class="card"><div class="k">'+k+'</div><div class="v" style="color:'+
     ((i===1||i===3)?col(i===1?s.returnPct:s.vsHoldPct):'var(--ink)')+'">'+v+'</div></div>').join('');
@@ -590,7 +917,10 @@ async function live() {
   if (process.env.ROT_DAYS !== '0') {
     try {
       const r = await backtest({ symbols });
-      backtest_ = { days: r.days, split: r.split, summary: r.summary, files: r.files };
+      backtest_ = {
+        days: r.days, split: r.split, summary: r.summary,
+        portfolio: r.portfolio, files: r.files,
+      };
     } catch (e) { console.error('ROT_BACKTEST failed:', e.message); }
   }
 
