@@ -810,95 +810,110 @@ export async function backtest({
 // Live paper book. One rule, one symbol set, no orders anywhere.
 // ---------------------------------------------------------------------------
 export class PaperBook {
-  constructor({ startUsd = START_USD, symbols = [], fee = FEE, targetW = TARGET_W, band = BAND, weights = null } = {}) {
-    this.fee = fee; this.targetW = targetW; this.band = band;
-    this.startUsd = startUsd;
+  // Runs the SAME rule runAccumulation measures -- ladder in on dips, de-risk
+  // below trend, re-enter after it lifts, take profit in slices -- so the live
+  // book and the 90-day result are the same strategy, not two cousins.
+  constructor({
+    startUsd = START_USD, symbols = [], fee = FEE,
+    stepDown = Number(process.env.ACC_STEP_DOWN || 0.05),
+    takeProfit = Number(process.env.ACC_TAKE_PROFIT || 0.10),
+    sellSlice = Number(process.env.ACC_SELL_SLICE || 0.25),
+    stakeFrac = Number(process.env.ACC_STAKE || 0.10),
+    trendBars = Number(process.env.ACC_TREND_BARS || 1440 * 7),
+    cutBelow = Number(process.env.ACC_CUT_BELOW || 0.08),
+    keepFloor = Number(process.env.ACC_KEEP_FLOOR || 0.25),
+    reentryRise = Number(process.env.ACC_REENTRY || 0.04),
+  } = {}) {
+    Object.assign(this, {
+      fee, stepDown, takeProfit, sellSlice, stakeFrac,
+      trendBars, cutBelow, keepFloor, reentryRise, startUsd,
+    });
     this.perSymbol = new Map();
-    this.weights = weights;
-    // Equal allocation only until volatility is known; setWeights reallocates
-    // the untraded remainder by risk once there are enough bars to measure it.
     const each = symbols.length ? startUsd / symbols.length : startUsd;
-    for (const s of symbols) {
-      this.perSymbol.set(s, {
-        usd: weights && weights[s] ? startUsd * weights[s] : each,
-        alloc: weights && weights[s] ? startUsd * weights[s] : each,
-        coin: 0, entry: null, last: null, trades: 0, fees: 0, turnover: 0,
-        pending: null, bars: [], rt: new RoundTrips(),
+    for (const sym of symbols) {
+      this.perSymbol.set(sym, {
+        alloc: each, usd: each, coin: 0, cost: 0,
+        entry: null, last: null, lastFill: null,
+        derisked: false, lowSinceCut: Infinity,
+        sum: 0, window: [], trend: null,
+        buys: 0, sells: 0, cuts: 0, fees: 0, turnover: 0,
+        barsSeen: 0, barsInMarket: 0, pending: null,
+        rt: new RoundTrips(),
       });
     }
     this.log = [];
-    this.weighted = !!weights;
   }
 
-  // Size by risk: once each symbol has enough history, reallocate the book so
-  // every symbol contributes equal volatility rather than equal dollars.
-  applyRiskWeights() {
-    const vols = {};
-    for (const [s, b] of this.perSymbol) {
-      const v = realisedVol(b.bars);
-      if (v) vols[s] = v;
-    }
-    if (Object.keys(vols).length < this.perSymbol.size) return false;
-    const w = riskWeights(vols);
-    const equity = [...this.perSymbol.values()]
-      .reduce((sum, b) => sum + b.usd + b.coin * (b.last || 0), 0);
-    if (!(equity > 0)) return false;
-    for (const [s, b] of this.perSymbol) {
-      b.alloc = equity * (w[s] ?? 0);
-      b.targetAlloc = b.alloc;
-      b.vol = r4(vols[s]);
-      b.riskWeight = w[s] ?? 0;
-    }
-    this.weights = w;
-    this.weighted = true;
-    console.log('ROT_WEIGHTS ' + JSON.stringify(w));
-    return true;
-  }
-
-  // Decide on a closed bar, execute on the next tick for that symbol, so no
-  // fill uses a price the decision could not have seen.
   onBar(symbol, bar) {
     const b = this.perSymbol.get(symbol);
-    if (!b || !(bar.close > 0)) return;
+    if (!b || !(bar.close > 0) || !(bar.open > 0)) return;
+
+    // Execute what the previous closed bar decided, at this bar's open.
+    if (b.pending) { this.execute(symbol, b, b.pending, bar.open); b.pending = null; }
+
     b.last = bar.close;
     if (b.entry === null) b.entry = bar.close;
-    b.bars.push({ close: bar.close });
-    if (b.bars.length > VOL_LOOKBACK) b.bars.shift();
-    if (!this.weighted && b.bars.length >= 60) this.applyRiskWeights();
+    if (b.lastFill === null) b.lastFill = bar.close;
+    b.window.push(bar.close); b.sum += bar.close;
+    if (b.window.length > this.trendBars) b.sum -= b.window.shift();
+    b.trend = b.sum / b.window.length;
 
-    if (b.pending !== null) {
-      this.execute(symbol, b, bar.open > 0 ? bar.open : bar.close);
-      b.pending = null;
-    }
     const eq = b.usd + b.coin * bar.close;
-    if (!(eq > 0)) return;
-    const w = (b.coin * bar.close) / eq;
-    if (b.coin === 0 && b.usd > 0) { b.pending = 'init'; return; }
-    if (Math.abs(w - this.targetW) > this.band) b.pending = w > this.targetW ? 'sell' : 'buy';
+    b.barsSeen++;
+    if (b.coin * bar.close > eq * 0.02) b.barsInMarket++;
+
+    const ready = b.window.length >= 60;
+    const belowTrend = ready && bar.close < b.trend * (1 - this.cutBelow);
+
+    if (belowTrend && !b.derisked && b.coin > 0) { b.pending = 'cut'; return; }
+    if (b.derisked) {
+      b.lowSinceCut = Math.min(b.lowSinceCut, bar.close);
+      if (!belowTrend && bar.close >= b.lowSinceCut * (1 + this.reentryRise)) {
+        b.derisked = false; b.lastFill = bar.close;
+      } else return;
+    }
+    if (bar.close <= b.lastFill * (1 - this.stepDown) || b.coin === 0) { b.pending = 'buy'; return; }
+    const avgCost = b.coin > 0 ? b.cost / b.coin : Infinity;
+    if (b.coin > 0 && bar.close >= avgCost * (1 + this.takeProfit)) b.pending = 'take';
   }
 
-  execute(symbol, b, price) {
-    const eq = b.usd + b.coin * price;
-    const want = eq * this.targetW;
-    const have = b.coin * price;
-    const delta = want - have;
-    const size = Math.abs(delta);
-    if (size < MIN_TRADE_USD) return;
-    if (delta > 0) {
-      const spend = Math.min(size, b.usd);
-      if (spend < MIN_TRADE_USD) return;
-      const bought = (spend * (1 - this.fee)) / price;
-      b.coin += bought;
-      b.usd -= spend; b.fees += spend * this.fee; b.turnover += spend; b.trades++;
-      b.rt.buy(bought, price, spend * this.fee);
-      this.note(symbol, 'BUY', spend, price);
-    } else {
-      const sellCoin = Math.min(size / price, b.coin);
+  execute(symbol, b, action, price) {
+    if (!(price > 0)) return;
+    if (action === 'cut') {
+      const keep = b.coin * this.keepFloor;
+      const sellCoin = b.coin - keep;
       const proceeds = sellCoin * price;
       if (proceeds < MIN_TRADE_USD) return;
-      b.coin -= sellCoin; b.usd += proceeds * (1 - this.fee);
-      b.fees += proceeds * this.fee; b.turnover += proceeds; b.trades++;
       b.rt.sell(sellCoin, price, proceeds * this.fee);
+      const avgCostNow = b.coin > 0 ? b.cost / b.coin : 0;
+      b.cost -= avgCostNow * sellCoin;
+      b.coin = keep; b.usd += proceeds * (1 - this.fee);
+      b.fees += proceeds * this.fee; b.turnover += proceeds; b.sells++; b.cuts++;
+      b.derisked = true; b.lowSinceCut = price;
+      this.note(symbol, 'CUT', proceeds, price);
+      return;
+    }
+    if (action === 'buy') {
+      const spend = Math.min(b.alloc * this.stakeFrac, b.usd);
+      if (spend < MIN_TRADE_USD) return;
+      const bought = (spend * (1 - this.fee)) / price;
+      b.coin += bought; b.usd -= spend; b.cost += spend;
+      b.rt.buy(bought, price, spend * this.fee);
+      b.fees += spend * this.fee; b.turnover += spend; b.buys++;
+      b.lastFill = price;
+      this.note(symbol, 'BUY', spend, price);
+      return;
+    }
+    if (action === 'take') {
+      const avgCost = b.coin > 0 ? b.cost / b.coin : 0;
+      const sellCoin = b.coin * this.sellSlice;
+      const proceeds = sellCoin * price;
+      if (proceeds < MIN_TRADE_USD) return;
+      b.rt.sell(sellCoin, price, proceeds * this.fee);
+      b.coin -= sellCoin; b.cost -= avgCost * sellCoin;
+      b.usd += proceeds * (1 - this.fee);
+      b.fees += proceeds * this.fee; b.turnover += proceeds; b.sells++;
+      b.lastFill = price;
       this.note(symbol, 'SELL', proceeds, price);
     }
   }
@@ -910,47 +925,59 @@ export class PaperBook {
 
   stats() {
     const rows = [], allTrips = [];
-    let equity = 0, fees = 0, trades = 0, turnover = 0;
+    let equity = 0, fees = 0, turnover = 0, buys = 0, sells = 0, cuts = 0;
+    let holdTotal = 0, realisedTotal = 0, unrealisedTotal = 0, cashTotal = 0;
     for (const [symbol, b] of this.perSymbol) {
       const price = b.last || 0;
       const eq = b.usd + b.coin * price;
-      equity += eq; fees += b.fees; trades += b.trades; turnover += b.turnover;
-      const rtStats = b.rt.stats();
+      equity += eq; fees += b.fees; turnover += b.turnover;
+      buys += b.buys; sells += b.sells; cuts += b.cuts; cashTotal += b.usd;
+      const hold = b.entry && price ? b.alloc * (price / b.entry) : null;
+      if (hold !== null) holdTotal += hold;
+      const st = b.rt.stats();
+      realisedTotal += st.realisedUsd || 0;
+      const unreal = b.coin * price - b.cost;
+      unrealisedTotal += unreal;
       rows.push({
-        symbol, equityUsd: r2(eq), usd: r2(b.usd), coin: r4(b.coin), price: r4(price),
-        weight: price > 0 && eq > 0 ? r4((b.coin * price) / eq) : null,
-        riskWeight: b.riskWeight ?? null, volPerBar: b.vol ?? null,
-        holdUsd: b.entry && price ? r2((b.alloc ?? (this.startUsd / this.perSymbol.size)) * (price / b.entry)) : null,
-        trades: b.trades, fees: r2(b.fees),
-        roundTrips: rtStats.roundTrips, winRate: rtStats.winRate,
-        expectancyUsd: rtStats.expectancyUsd, realisedUsd: rtStats.realisedUsd,
+        symbol, equityUsd: r2(eq), holdUsd: hold === null ? null : r2(hold),
+        usd: r2(b.usd), coin: r4(b.coin), price: r4(price),
+        avgCost: b.coin > 0 ? r4(b.cost / b.coin) : null,
+        trend: b.trend ? r4(b.trend) : null,
+        belowTrend: b.trend ? price < b.trend * (1 - this.cutBelow) : null,
+        state: b.derisked ? 'DE-RISKED (waiting to re-enter)' : 'ACTIVE',
+        exposurePct: eq > 0 ? r4((b.coin * price / eq) * 100) : null,
+        inMarketPct: b.barsSeen ? r4((b.barsInMarket / b.barsSeen) * 100) : null,
+        buys: b.buys, sells: b.sells, cuts: b.cuts,
+        roundTrips: st.roundTrips, winRate: st.winRate,
+        realisedUsd: st.realisedUsd, unrealisedUsd: r2(unreal),
+        fees: r2(b.fees),
       });
       allTrips.push(...b.rt.closed);
     }
-    rows.sort((a, b) => (b.equityUsd ?? 0) - (a.equityUsd ?? 0));
-    const holdTotal = rows.reduce((s, r) => s + (r.holdUsd ?? 0), 0);
+    rows.sort((a, b2) => (b2.equityUsd ?? 0) - (a.equityUsd ?? 0));
+    const agg = new RoundTrips(); agg.closed = allTrips;
     return {
-      engine: 'ROTATION-LAB-v0.1-paper',
+      engine: 'ROTATION-LAB-v0.2-accumulate-paper',
       mode: 'PAPER_ONLY_NO_ORDERS',
-      rule: `band rebalancing to ${Math.round(TARGET_W * 100)}% coin, rebalanced when weight drifts past ${Math.round(BAND * 100)} points; spot, no leverage, no forecast`,
+      rule: `ladder in a ${Math.round(this.stakeFrac * 100)}% stake each ${Math.round(this.stepDown * 100)}% dip; `
+        + `de-risk to ${Math.round(this.keepFloor * 100)}% when price sits ${Math.round(this.cutBelow * 100)}% below its `
+        + `${Math.round(this.trendBars / 1440)}-day trend; re-enter after a ${Math.round(this.reentryRise * 100)}% lift off the low; `
+        + `take ${Math.round(this.sellSlice * 100)}% profit slices at +${Math.round(this.takeProfit * 100)}% over average cost. `
+        + `Spot, no leverage, no forecast.`,
       startUsd: this.startUsd,
       equityUsd: r2(equity),
       returnPct: r4((equity / this.startUsd - 1) * 100),
       holdUsd: r2(holdTotal),
       vsHoldPct: holdTotal > 0
-        ? r4((equity / this.startUsd - 1) * 100 - (holdTotal / this.startUsd - 1) * 100)
-        : null,
-      feesPaid: r2(fees), trades, turnoverUsd: r2(turnover),
-      fee: this.fee, targetW: this.targetW, band: this.band,
-      sizing: this.weighted ? 'risk parity (inverse volatility, capped)' : 'equal dollars (warming up)',
-      maxWeight: MAX_WEIGHT,
-      riskWeights: this.weights,
-      // Win and success rates over CLOSED round trips, not over rebalances.
-      book: (() => {
-        const agg = new RoundTrips();
-        agg.closed = allTrips;
-        return agg.stats();
-      })(),
+        ? r4((equity / this.startUsd - 1) * 100 - (holdTotal / this.startUsd - 1) * 100) : null,
+      cashUsd: r2(cashTotal),
+      cashPct: equity > 0 ? r4((cashTotal / equity) * 100) : null,
+      realisedUsd: r2(realisedTotal),
+      unrealisedUsd: r2(unrealisedTotal),
+      feesPaid: r2(fees), turnoverUsd: r2(turnover),
+      buys, sells, cuts, trades: buys + sells,
+      fee: this.fee,
+      book: agg.stats(),
       positions: rows,
       recent: this.log.slice(-25).reverse(),
     };
@@ -1137,20 +1164,39 @@ export function selfTest() {
     assert(res.coinEnd >= -1e-6, 'the book must never go short');
   }
 
-  // Live paper book: no order path, and weights converge toward the target.
-  const book = new PaperBook({ startUsd: 1000, symbols: ['AAAUSDT', 'BBBUSDT'] });
-  for (let i = 0; i < 300; i++) {
-    const p = 100 * (1 + 0.2 * Math.sin(i / 25));
-    book.onBar('AAAUSDT', { time: 1700000000000 + i * MINUTE, open: p, high: p, low: p, close: p });
+  // Live paper book must implement the SAME rule the backtest measures, so a
+  // decline must make it cut and hold cash, and it must never place an order.
+  {
+    const book = new PaperBook({ startUsd: 1000, symbols: ['AAAUSDT', 'BBBUSDT'], trendBars: 120 });
+    // The decline must be steep enough that price actually falls the cut
+    // threshold below its trailing mean: a slow bleed never opens that gap,
+    // which is a property of the rule, not a fault in it.
+    for (let i = 0; i < 900; i++) {
+      const p = 100 * (1 - i * 0.001);
+      book.onBar('AAAUSDT', { time: 1700000000000 + i * MINUTE, open: p, high: p, low: p, close: p });
+    }
+    const st = book.stats();
+    assert.equal(st.mode, 'PAPER_ONLY_NO_ORDERS');
+    assert(st.engine.includes('accumulate'), 'the live engine must be the accumulation rule');
+    const a = st.positions.find(r => r.symbol === 'AAAUSDT');
+    assert(a.cuts >= 1, 'a sustained decline must trigger the de-risk step');
+    assert(a.usd > 0, 'cash must be held after cutting');
+    assert(st.cashPct > 20, 'the book must sit largely in cash through a decline');
+    // Realised and unrealised must be separated, as in the backtest.
+    assert('realisedUsd' in st && 'unrealisedUsd' in st);
+    // An unfed symbol must do nothing at all.
+    const bb = st.positions.find(r => r.symbol === 'BBBUSDT');
+    assert.equal(bb.buys + bb.sells, 0, 'an unfed symbol must not trade');
+    // Causality: nothing may execute on the bar that decided it.
+    const fresh = new PaperBook({ startUsd: 1000, symbols: ['CCCUSDT'], trendBars: 120 });
+    fresh.onBar('CCCUSDT', { time: 0, open: 100, high: 100, low: 100, close: 100 });
+    const after1 = fresh.stats().positions[0];
+    assert.equal(after1.buys, 0, 'the first bar may only decide, never fill');
+    fresh.onBar('CCCUSDT', { time: MINUTE, open: 100, high: 100, low: 100, close: 100 });
+    assert.equal(fresh.stats().positions[0].buys, 1, 'the fill lands on the next bar');
   }
-  const st = book.stats();
-  assert.equal(st.mode, 'PAPER_ONLY_NO_ORDERS');
-  assert(st.trades > 0, 'the paper book must have rebalanced');
-  const a = st.positions.find(r => r.symbol === 'AAAUSDT');
-  assert(Math.abs(a.weight - TARGET_W) <= BAND + 0.02, 'weight must sit near the target');
-  assert(st.positions.find(r => r.symbol === 'BBBUSDT').trades === 0, 'an unfed symbol must not trade');
 
-  console.log('ROTATION-LAB self-test PASS: no free money on a flat path, trails a rally, beats a decline, harvests a range, fees charged and scaled, next-open causality, grid accumulates, no leverage or shorting, a collapse reads as a loss, FIFO round trips, de-risk beats averaging down, equal risk contributions, paper book has no order path');
+  console.log('ROTATION-LAB self-test PASS: no free money on a flat path, trails a rally, beats a decline, harvests a range, fees charged and scaled, next-open causality, grid accumulates, no leverage or shorting, a collapse reads as a loss, FIFO round trips, de-risk beats averaging down, equal risk contributions, live book runs the measured rule and has no order path');
 }
 
 // ---------------------------------------------------------------------------
