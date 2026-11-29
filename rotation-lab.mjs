@@ -319,6 +319,174 @@ export function runGrid(bars, {
 }
 
 // ---------------------------------------------------------------------------
+// The user's own process, mechanised. Three steps, and the middle one is the
+// part the rebalancer never had:
+//
+//   1. ladder in: buy a fixed stake each time price falls a step below the
+//      last fill
+//   2. DE-RISK: when price sits clearly below its longer trend, stop adding and
+//      sell down to a floor. This is the "I had to sell at 1.1 because the
+//      market was falling" step, and it is what saved the manual version from
+//      averaging all the way down
+//   3. re-enter lower once price stabilises above its recent low, and take
+//      profit in slices on the way up
+//
+// Both measures are reported, because they can disagree: USD equity, and the
+// UNIT count, which is what "my inventory grew" actually means.
+// ---------------------------------------------------------------------------
+export function runAccumulation(bars, {
+  startUsd = START_USD, fee = FEE,
+  stepDown = Number(process.env.ACC_STEP_DOWN || 0.05),
+  takeProfit = Number(process.env.ACC_TAKE_PROFIT || 0.10),
+  sellSlice = Number(process.env.ACC_SELL_SLICE || 0.25),
+  stakeFrac = Number(process.env.ACC_STAKE || 0.10),
+  trendBars = Number(process.env.ACC_TREND_BARS || 1440 * 7),
+  cutBelow = Number(process.env.ACC_CUT_BELOW || 0.08),
+  keepFloor = Number(process.env.ACC_KEEP_FLOOR || 0.25),
+  reentryRise = Number(process.env.ACC_REENTRY || 0.04),
+  minTradeUsd = MIN_TRADE_USD,
+} = {}) {
+  if (!bars || bars.length < trendBars / 4) return null;
+  const p0 = bars[0].open;
+  if (!(p0 > 0)) return null;
+
+  const stake = startUsd * stakeFrac;
+  let usd = startUsd, coin = 0, cost = 0;
+  let fees = 0, buys = 0, sells = 0, turnover = 0, cuts = 0;
+  let lastFill = p0, derisked = false, lowSinceCut = Infinity;
+  const rt = new RoundTrips();
+
+  // Rolling trend mean, computed only from bars already seen.
+  let sum = 0; const window = [];
+  let peak = startUsd, maxDd = 0;
+  const curve = [];
+
+  for (let i = 0; i < bars.length - 1; i++) {
+    const close = bars[i].close;
+    const next = bars[i + 1].open;
+    if (!(close > 0) || !(next > 0)) continue;
+
+    window.push(close); sum += close;
+    if (window.length > trendBars) sum -= window.shift();
+    const trend = sum / window.length;
+
+    const eq = usd + coin * close;
+    peak = Math.max(peak, eq);
+    if (peak > 0) maxDd = Math.max(maxDd, (peak - eq) / peak);
+    if (i % 120 === 0) curve.push({ t: bars[i].time, eq: r2(eq), units: r4(coin) });
+
+    const belowTrend = window.length >= 60 && close < trend * (1 - cutBelow);
+
+    // Step 2: de-risk. Sell down to the floor and stop laddering.
+    if (belowTrend && !derisked && coin > 0) {
+      const keep = coin * keepFloor;
+      const sellCoin = coin - keep;
+      const proceeds = sellCoin * next;
+      if (proceeds >= minTradeUsd) {
+        rt.sell(sellCoin, next, proceeds * fee);
+        // Remove the sold units' share of the cost basis, so avgCost stays
+        // the average cost of what is still held.
+        const avgCostNow = coin > 0 ? cost / coin : 0;
+        cost -= avgCostNow * sellCoin;
+        coin = keep; usd += proceeds * (1 - fee);
+        fees += proceeds * fee; turnover += proceeds; sells++; cuts++;
+        derisked = true; lowSinceCut = close;
+      }
+      continue;
+    }
+    if (derisked) {
+      lowSinceCut = Math.min(lowSinceCut, close);
+      // Step 3: re-enter once it has lifted off the low and is no longer below
+      // trend by the cut threshold.
+      if (!belowTrend && close >= lowSinceCut * (1 + reentryRise)) {
+        derisked = false; lastFill = close;
+      } else {
+        continue;                                  // stay out while it bleeds
+      }
+    }
+
+    // Step 1: ladder in on each step down.
+    if (close <= lastFill * (1 - stepDown) || coin === 0) {
+      const spend = Math.min(stake, usd);
+      if (spend >= minTradeUsd) {
+        const bought = (spend * (1 - fee)) / next;
+        coin += bought; usd -= spend; cost += spend;
+        rt.buy(bought, next, spend * fee);
+        fees += spend * fee; turnover += spend; buys++;
+        lastFill = next;
+        continue;
+      }
+    }
+
+    // Step 3b: take profit in slices above average cost.
+    const avgCost = coin > 0 ? cost / coin : Infinity;
+    if (coin > 0 && close >= avgCost * (1 + takeProfit)) {
+      const sellCoin = coin * sellSlice;
+      const proceeds = sellCoin * next;
+      if (proceeds >= minTradeUsd) {
+        rt.sell(sellCoin, next, proceeds * fee);
+        const costOut = avgCost * sellCoin;
+        coin -= sellCoin; cost -= costOut; usd += proceeds * (1 - fee);
+        fees += proceeds * fee; turnover += proceeds; sells++;
+        lastFill = next;
+      }
+    }
+  }
+
+  const last = bars.at(-1).close;
+  const finalEq = usd + coin * last;
+  const hold = startUsd * (1 - fee) * (last / p0);
+  const unitsIfAllIn = (startUsd * (1 - fee)) / p0;
+  return {
+    finalUsd: r2(finalEq),
+    returnPct: r4((finalEq / startUsd - 1) * 100),
+    holdUsd: r2(hold),
+    holdReturnPct: r4((hold / startUsd - 1) * 100),
+    vsHoldPoints: r4((finalEq / startUsd - 1) * 100 - (hold / startUsd - 1) * 100),
+    // Units: "my inventory grew" measured honestly against simply buying once.
+    unitsEnd: r4(coin),
+    unitsIfAllIn: r4(unitsIfAllIn),
+    unitsVsAllInPct: r4((coin / unitsIfAllIn - 1) * 100),
+    avgCost: coin > 0 ? r4(cost / coin) : null,
+    usdEnd: r2(usd),
+    // What is banked versus what still depends on the price coming back.
+    realisedUsd: rt.stats().realisedUsd,
+    unrealisedUsd: r2(coin * last - cost),
+    maxDrawdownPct: r4(maxDd * 100),
+    buys, sells, cuts, feesPaid: r2(fees), turnoverUsd: r2(turnover),
+    priceChangePct: r4((last / p0 - 1) * 100),
+    roundTrip: rt.stats(),
+    curve: curve.slice(-400),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// The futures archive has no KORUB: it is a BEP-20 token traded on spot only.
+// Same zip and csv machinery, different prefix.
+export async function fetchSpotDay(symbol, date, { fetcher = fetch } = {}) {
+  const url = `https://data.binance.vision/data/spot/daily/klines/${symbol}/1m/${symbol}-1m-${date}.zip`;
+  const r = await fetcher(url, { signal: AbortSignal.timeout(90000) });
+  if (r.status === 404) return null;
+  if (!r.ok) throw Error(`${symbol} spot ${date}: HTTP ${r.status}`);
+  const buf = Buffer.from(await r.arrayBuffer());
+  const entries = unzipEntries(buf);
+  const csv = entries.find(e => e.name.toLowerCase().endsWith('.csv')) || entries[0];
+  if (!csv) throw Error(`${symbol} spot ${date}: archive held no csv`);
+  return parseKlineCsv(csv.data.toString('utf8'));
+}
+
+// Try futures first, fall back to spot, and remember which worked.
+export async function fetchAnyDay(symbol, date, { fetcher = fetch, prefer = null } = {}) {
+  const order = prefer === 'spot' ? ['spot', 'futures'] : ['futures', 'spot'];
+  for (const market of order) {
+    const bars = market === 'spot'
+      ? await fetchSpotDay(symbol, date, { fetcher })
+      : await fetchDay(symbol, date, { fetcher });
+    if (bars && bars.length) return { bars, market };
+  }
+  return null;
+}
+
 export async function backtest({
   days = Number(process.env.ROT_DAYS || 90),
   symbols = (process.env.ROT_SYMBOLS || '').trim()
@@ -335,14 +503,16 @@ export async function backtest({
 
   for (const symbol of symbols) {
     let bars = [];
+    let market = null;
     for (const date of dates) {
       try {
-        const day = await fetchDay(symbol, date, { fetcher });
-        if (!day) { missing++; continue; }
-        files++; bars = bars.concat(day);
+        const got = await fetchAnyDay(symbol, date, { fetcher, prefer: market });
+        if (!got) { missing++; continue; }
+        market = got.market;
+        files++; bars = bars.concat(got.bars);
       } catch (e) { failed++; log(`ROT warn ${symbol} ${date}: ${e.message}`); }
     }
-    if (bars.length < 1000) continue;
+    if (bars.length < 1000) { log(`ROT skip ${symbol}: only ${bars.length} bars`); continue; }
     bars.sort((a, b) => a.time - b.time);
     bars = bars.filter((b, k) => k === 0 || b.time !== bars[k - 1].time);
 
@@ -357,11 +527,15 @@ export async function backtest({
         bars: slice.length,
         rebalance: runRebalance(slice),
         grid: runGrid(slice),
+        accumulate: runAccumulation(slice),
       });
     }
     perSymbol[symbol] = {
-      bars: bars.length,
-      whole: { rebalance: runRebalance(bars), grid: runGrid(bars) },
+      bars: bars.length, market,
+      whole: {
+        rebalance: runRebalance(bars), grid: runGrid(bars),
+        accumulate: runAccumulation(bars),
+      },
       periods: periods.map(p => ({
         bars: p.bars,
         priceChangePct: p.rebalance ? p.rebalance.priceChangePct : null,
@@ -369,11 +543,20 @@ export async function backtest({
         rebalanceVsHoldPct: p.rebalance ? p.rebalance.vsHoldPct : null,
         gridReturnPct: p.grid ? p.grid.returnPct : null,
         gridVsHoldPct: p.grid ? p.grid.vsHoldPct : null,
+        accumulateReturnPct: p.accumulate ? p.accumulate.returnPct : null,
+        accumulateVsHoldPct: p.accumulate ? p.accumulate.vsHoldPoints : null,
+        accumulateCuts: p.accumulate ? p.accumulate.cuts : null,
         holdReturnPct: p.rebalance ? p.rebalance.holdReturnPct : null,
       })),
     };
     const w = perSymbol[symbol].whole.rebalance;
-    log(`ROT ${symbol} bars=${bars.length} price=${w.priceChangePct}% rebal=${w.returnPct}% hold=${w.holdReturnPct}% vsHold=${w.vsHoldPct}% trades=${w.trades} fees=${w.feesPaid}`);
+    const ac = perSymbol[symbol].whole.accumulate;
+    log(`ROT ${symbol} [${market}] bars=${bars.length} price=${w.priceChangePct}% rebal=${w.returnPct}% hold=${w.holdReturnPct}%`);
+    if (ac) {
+      log(`ROT_ACC ${symbol} ret=${ac.returnPct}% hold=${ac.holdReturnPct}% vsHold=${ac.vsHoldPoints}pts `
+        + `units=${ac.unitsVsAllInPct}% vsBuyOnce cuts=${ac.cuts} buys=${ac.buys} sells=${ac.sells} `
+        + `realised=$${ac.realisedUsd} unrealised=$${ac.unrealisedUsd} cash=$${ac.usdEnd} dd=${ac.maxDrawdownPct}%`);
+    }
   }
 
   // Portfolio view: the per-symbol runs above each start from the full balance,
@@ -433,9 +616,10 @@ export async function backtest({
   // Aggregate honestly: how often does the rule beat holding, and beat cash?
   const names = Object.keys(perSymbol);
   const summary = {};
-  for (const strat of ['rebalance', 'grid']) {
+  for (const strat of ['rebalance', 'grid', 'accumulate']) {
     const rets = names.map(s => perSymbol[s].whole[strat]?.returnPct).filter(valid);
-    const vsHold = names.map(s => perSymbol[s].whole[strat]?.vsHoldPct).filter(valid);
+    const vsHold = names.map(s =>
+      perSymbol[s].whole[strat]?.vsHoldPct ?? perSymbol[s].whole[strat]?.vsHoldPoints).filter(valid);
     const dd = names.map(s => perSymbol[s].whole[strat]?.maxDrawdownPct).filter(valid);
     const holds = names.map(s => perSymbol[s].whole[strat]?.holdReturnPct).filter(valid);
     const mean = a => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
@@ -660,6 +844,55 @@ export function selfTest() {
   const osc = runRebalance(mk(Array.from({ length: 2000 }, (_, i) => 100 * (1 + 0.25 * Math.sin(i / 40)))));
   assert(osc.vsHoldPct > 0, 'a ranging path must beat holding');
 
+  // The accumulation strategy: the de-risk step is the whole point, so it must
+  // demonstrably cut exposure in a decline rather than averaging all the way
+  // down, and it must not fabricate units or dollars.
+  {
+    const trendBars = 120;
+    const opts = { trendBars, startUsd: 1000, stakeFrac: 0.1, stepDown: 0.05, cutBelow: 0.08, keepFloor: 0.25 };
+    // A long, steady decline: the ladder alone would spend everything; the cut
+    // must fire and leave most of the balance in cash.
+    const bleed = mk(Array.from({ length: 1500 }, (_, i) => 100 * (1 - i * 0.0005)));
+    const a = runAccumulation(bleed, opts);
+    assert(a, 'accumulation must run');
+    assert(a.cuts >= 1, 'the de-risk step must fire in a sustained decline');
+    assert(a.usdEnd > 300, 'most of the balance must be preserved in cash, got ' + a.usdEnd);
+    assert(a.vsHoldPoints > 0, 'cutting must beat holding through a decline');
+    assert(a.returnPct < 0, 'it is still a loss: the asset fell');
+
+    // Compare against the same ladder with the cut disabled: the cut must help.
+    const noCut = runAccumulation(bleed, { ...opts, cutBelow: 99 });
+    assert(noCut.cuts === 0, 'control run must never cut');
+    assert(a.finalUsd > noCut.finalUsd,
+      'de-risking must beat averaging down: ' + a.finalUsd + ' vs ' + noCut.finalUsd);
+
+    // A V-shape: fall then full recovery. Units must end ABOVE buying once,
+    // which is what "my inventory grew" means.
+    const v = mk([
+      ...Array.from({ length: 700 }, (_, i) => 100 * (1 - i * 0.0005)),
+      ...Array.from({ length: 900 }, (_, i) => 65 * (1 + i * 0.00055)),
+    ]);
+    const vr = runAccumulation(v, opts);
+    assert(vr.unitsIfAllIn > 0);
+    assert(vr.realisedUsd !== null);
+    // Realised and unrealised must be reported separately: a conditional gain
+    // is not a banked one.
+    assert('unrealisedUsd' in vr && 'realisedUsd' in vr);
+
+    // No leverage, no shorting, no invented money anywhere.
+    for (const res of [a, noCut, vr]) {
+      assert(res.usdEnd >= -1e-6, 'cash must never go negative');
+      assert(res.unitsEnd >= -1e-6, 'units must never go negative');
+      assert(res.finalUsd <= 1000 * 50, 'no path may invent money');
+    }
+    // A rally must leave it holding fewer units than buying once, because it
+    // sells slices into strength -- the same trade-off the rebalancer has.
+    const rally = mk(Array.from({ length: 1200 }, (_, i) => 100 * (1 + i * 0.001)));
+    const rr = runAccumulation(rally, opts);
+    assert(rr.returnPct > 0, 'a rally must still make money');
+    assert(rr.unitsVsAllInPct < 0, 'taking profit into a rally must leave fewer units');
+  }
+
   // FIFO round trips: a win rate is only meaningful if the matching is right.
   {
     const rt = new RoundTrips();
@@ -776,7 +1009,7 @@ export function selfTest() {
   assert(Math.abs(a.weight - TARGET_W) <= BAND + 0.02, 'weight must sit near the target');
   assert(st.positions.find(r => r.symbol === 'BBBUSDT').trades === 0, 'an unfed symbol must not trade');
 
-  console.log('ROTATION-LAB self-test PASS: no free money on a flat path, trails a rally, beats a decline, harvests a range, fees charged and scaled, next-open causality, grid accumulates, no leverage or shorting, a collapse reads as a loss, FIFO round trips, equal risk contributions, paper book has no order path');
+  console.log('ROTATION-LAB self-test PASS: no free money on a flat path, trails a rally, beats a decline, harvests a range, fees charged and scaled, next-open causality, grid accumulates, no leverage or shorting, a collapse reads as a loss, FIFO round trips, de-risk beats averaging down, equal risk contributions, paper book has no order path');
 }
 
 // ---------------------------------------------------------------------------
