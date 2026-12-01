@@ -393,6 +393,18 @@ export class Model {
 // ---------------------------------------------------------------------------
 // Paper book. Learns from EVERY signal; enters only where the gate allows.
 // ---------------------------------------------------------------------------
+export function waveOpportunity(hist,x){
+ if(!x||hist.length<WINDOW)return 0;
+ const base=hist.slice(0,-3),last=hist.at(-1),prev=hist.at(-2);
+ const side=Math.sign(x.flow),range=last.high-last.low;
+ const avg=mean(base.map(b=>b.quoteVolume)),rv=mean(hist.slice(-3).map(b=>b.quoteVolume))/avg;
+ const hi=Math.max(...base.slice(-8).map(b=>b.high)),lo=Math.min(...base.slice(-8).map(b=>b.low));
+ const closeLoc=range>0?(last.close-last.low)/range:.5;
+ if(!side||Math.abs(x.flow)<.12||rv<1.15||Math.abs(x.move)<.8||Math.abs(x.move)>10)return 0;
+ if(side===1&&last.close>hi&&last.close>prev.close&&closeLoc>.58)return 1;
+ if(side===-1&&last.close<lo&&last.close<prev.close&&closeLoc<.42)return -1;
+ return 0;
+}
 export class Lab {
   constructor(model = new Model()) {
     this.model = model;
@@ -426,27 +438,30 @@ export class Lab {
     this.advanceOpen(symbol, b, t);
     this.advanceLabel(symbol, b, t);
 
-    if (this.walking.has(symbol)) return;        // one pending signal per symbol
+    const labeling=this.walking.has(symbol);
+    if (labeling && !this.activePaper) return;
     const x = feature(hist, this.oiFor(symbol));
     if (!x) return;
-    this.counters.signals++;
-
+    if(!labeling)this.counters.signals++;
     // Start the forward label walk for this signal regardless of the decision:
     // the model must learn from signals it declined, or it only ever sees its
     // own choices.
-    this.walking.set(symbol, { x, side: x.anchor, entry: x.price, bars: [], startAt: t });
+    if(!labeling)this.walking.set(symbol, { x, side: x.anchor, entry: x.price, bars: [], startAt: t });
 
     const d = this.model.estimate(x.kind);
-    if (!d.enter) { this.counters[d.reason === 'WARMUP' ? 'warmup' : 'wait']++; return; }
+    const probe=this.activePaper&&!d.enter?waveOpportunity(hist,x):0;
+    if (!d.enter&&!probe) { if(!labeling)this.counters[d.reason === 'WARMUP' ? 'warmup' : 'wait']++; return; }
+    if(labeling&&!probe)return;
     if (this.open.has(symbol) || this.open.size >= 6 || this.balance <= 0) return;
 
-    const riskCash = this.balance * 0.0025;
-    const qty = Math.min(riskCash / (x.price * (x.risk + COST)), this.balance * 0.15 / x.price);
+    const today=new Date(t).toISOString().slice(0,10);if(this.day!==today){this.day=today;this.dayStart=this.balance;}if(this.balance<this.dayStart*.985)return;
+    const riskCash = this.balance * (probe?.00075:.0025);
+    const qty = Math.min(riskCash / (x.price * (x.risk + COST)), this.balance * (probe?.035:.15) / x.price);
     if (!valid(qty) || qty <= 0) return;
     this.open.set(symbol, {
-      side: x.anchor, entry: x.price, entryAt: t, risk: x.risk, qty,
-      riskCash: qty * x.price * (x.risk + COST), kind: x.kind,
-      peakR: -Infinity, last: x.price, expectedR: d.lower,
+      side: probe||x.anchor, entry: x.price, entryAt: t, risk: x.risk, qty,
+      riskCash: qty * x.price * x.risk, kind: probe?'ACTIVE_WAVE_PROBE':x.kind,
+      peakR: -Infinity, last: x.price, expectedR: probe?null:d.lower,probe:!!probe,
     });
     this.counters.opened++;
   }
@@ -486,6 +501,12 @@ export class Lab {
       if (this.closed.length > 500) this.closed.shift();
     };
     if (adverse <= -STOP_R) return settle(-STOP_R, 'STOP');
+    if(q.probe){
+      if(q.peakR>=.9&&adverse<=Math.max(.15,q.peakR-.55))return settle(Math.min(Math.max(.15,q.peakR-.55),rOf(b.open)),'PROBE_TRAIL');
+      q.peakR=Math.max(q.peakR,favorable);
+      if(t-q.entryAt>=45*MINUTE)return settle(rOf(b.close),'PROBE_HORIZON');
+      return;
+    }
     q.peakR = Math.max(q.peakR, favorable);
     if (q.peakR >= TRAIL_ACTIVATE) {
       const trail = q.peakR - TRAIL_GIVEBACK;
@@ -497,7 +518,7 @@ export class Lab {
   stats() {
     const eligible = Object.entries(this.model.stats()).filter(([, v]) => v.eligible);
     return {
-      engine: 'EXPLOSION-LAB-v0.1-research',
+      engine: 'EXPLOSION-LAB-v0.2-active-paper',
       mode: 'RESEARCH_PAPER_ONLY',
       design: {
         window: WINDOW, maxHoldMinutes: MAX_HOLD / MINUTE, stopR: STOP_R,
@@ -1209,7 +1230,7 @@ tick();setInterval(tick,15000);
 // ---------------------------------------------------------------------------
 async function live() {
   const { default: WebSocket } = await import('ws');
-  const lab = new Lab();
+  const lab = new Lab();lab.activePaper=true;
   const sockets = new Set();
   let symbols = [], lastMessage = 0, errors = 0, started = false;
   let seed = { state: 'off' };
@@ -1326,7 +1347,9 @@ async function live() {
       // oiBand 'unknown' buckets that can never match the seeded ones, so
       // everything the history taught us would sit unused.
       const wanted = new Set(seedSymbols);
-      symbols = seedSymbols.length ? tradable.filter(s => wanted.has(s)) : tradable;
+      const seeded=tradable.filter(s=>wanted.has(s));let extra=[];
+      try{const tick=await fetch('https://fapi.binance.com/fapi/v1/ticker/24hr',{signal:AbortSignal.timeout(15000)});if(tick.ok){const allowed=new Set(tradable);extra=(await tick.json()).filter(x=>allowed.has(x.symbol)&&Number(x.quoteVolume)>5000000&&Number(x.lowPrice)>0).sort((a,b)=>Math.log(Number(b.highPrice)/Number(b.lowPrice))-Math.log(Number(a.highPrice)/Number(a.lowPrice))).slice(0,80).map(x=>x.symbol);}}catch{}
+      symbols=[...new Set([...seeded,...extra])];if(!symbols.length)symbols=tradable.slice(0,80);
       if (!symbols.length) throw Error('no futures symbols');
       if (seedSymbols.length) {
         const absent = seedSymbols.filter(s => !tradable.includes(s));
@@ -1334,7 +1357,7 @@ async function live() {
           seeded: seedSymbols.length, live: symbols.length, notTradable: absent,
         }));
       }
-      if (useLiveOi) { pollOi(symbols); setInterval(() => pollOi(symbols), 5 * MINUTE); }
+      if (useLiveOi) { const oiSymbols=symbols.filter(s=>wanted.has(s));pollOi(oiSymbols);setInterval(() => pollOi(oiSymbols), 5 * MINUTE); }
       // Stagger the opens: this IP already carries the live engine's sockets,
       // and Binance throttles connections per IP per minute.
       for (let i = 0; i < symbols.length; i += 80) {
@@ -1354,11 +1377,13 @@ async function live() {
   // listening above, so the dashboard stays reachable and reports seed.state
   // while this runs. A failure here is never fatal: the lab falls back to
   // live-only collection.
+  start();
   const seedDays = Number(process.env.LAB_HISTORY_DAYS || 0);
   if (seedDays > 0) {
     seed = { state: 'running', days: seedDays, startedAt: new Date().toISOString() };
     try {
-      const r = await runHistory({ days: seedDays, model: lab.model });
+      const r = await runHistory({ days: seedDays, model: new Model() });
+      lab.model=r.model;
       seed = {
         state: 'done', days: seedDays, files: r.files, missing: r.missing,
         failed: r.failed, bars: r.bars, signals: r.counters.signals,
@@ -1380,8 +1405,6 @@ async function live() {
       console.error('LAB_SEED failed:', e.message);
     }
   }
-
-  start();
 
   setInterval(() => {
     const s = lab.stats();

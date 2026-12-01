@@ -119,7 +119,7 @@ export class Paper {
  }
  stats(){
   const profits=this.grossProfit,losses=this.grossLoss;
-  return {engine:'PAQE-Institutional-v0.5.2-paper',mode:'PAPER_ONLY',balance:this.balance,equity:this.equity(),realizedPnl:this.balance-1000,open:this.open.size,closed:this.counters.closed,winRate:this.counters.closed?this.totalWins/this.counters.closed:null,profitFactor:losses?profits/losses:null,costRoundTrip:COST,model:this.model.stats(),counters:this.counters,positions:[...this.open.entries()].map(([symbol,q])=>({symbol,side:q.side===1?'LONG':'SHORT',entry:q.entry,price:q.last,pnl:this.pnl(q,q.last),entryAt:q.entryAt,lastAt:q.lastAt,peak:q.peak,expectedR:q.expectedR})),recent:this.closed.slice(-50)};
+  return {engine:'PAQE-Institutional-v0.6-active-paper',mode:'PAPER_ONLY',balance:this.balance,equity:this.equity(),realizedPnl:this.balance-1000,open:this.open.size,closed:this.counters.closed,winRate:this.counters.closed?this.totalWins/this.counters.closed:null,profitFactor:losses?profits/losses:null,costRoundTrip:COST,model:this.model.stats(),counters:this.counters,positions:[...this.open.entries()].map(([symbol,q])=>({symbol,side:q.side===1?'LONG':'SHORT',entry:q.entry,price:q.last,pnl:this.pnl(q,q.last),entryAt:q.entryAt,lastAt:q.lastAt,peak:q.peak,expectedR:q.expectedR})),recent:this.closed.slice(-50)};
  }
 }
 
@@ -262,7 +262,7 @@ async function live(){
  const czGet=store.db.prepare("SELECT payload FROM market_metadata WHERE key='coinalyze'");
  const czSet=store.db.prepare("INSERT INTO market_metadata(key,payload) VALUES('coinalyze',?) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload");
  const cz=new Coinalyze(process.env.COINALYZE_API_KEY,{saved:JSON.parse(czGet.get()?.payload||'{}'),log:(...args)=>store.log(...args)});
- const restored=store.load(paper);paper.institutionalOnly=true;
+ const restored=store.load(paper);paper.institutionalOnly=true;shadow.activePaper=true;
  paper.storageHealthy=store.save(paper);
  if(!paper.storageHealthy)throw Error('Initial database save failed');
  const log=(level,category,message)=>store.log(level,category,message);
@@ -279,11 +279,11 @@ async function live(){
  const persist=()=>{const previous=paper.storageHealthy;paper.storageHealthy=store.save(paper);if(previous!==paper.storageHealthy)log(paper.storageHealthy?'INFO':'ERROR','DATABASE',paper.storageHealthy?'Saving recovered':'Saving failed: '+store.error);};
  shadow.onEntry=(p,q,h)=>{
   if(!['EXCHANGE_INFO','COINALYZE_BINANCE'].includes(universeSource)||!shadow.allowed.has(p.s)||!paper.storageHealthy||paper.open.has(p.s)||paper.open.size>=6||paper.balance<=0||paper.equity()<=paper.dayStart*.98)return;
-  const side=p.execSide;if(![1,-1].includes(side)||!Number.isFinite(p.execEV)||p.execEV<=0)return;
+  const side=p.execSide;if(![1,-1].includes(side)||(!p.probe&&(!Number.isFinite(p.execEV)||p.execEV<=0)))return;
   const entry=side===1?q.ask:q.bid,equity=paper.equity(),positions=[...paper.open.values()],gross=positions.reduce((v,x)=>v+x.qty*x.last,0),sameSide=positions.filter(x=>x.side===side).reduce((v,x)=>v+x.qty*x.last,0);
-  const qty=Math.min(100/entry,paper.balance*.0025/(entry*p.risk),paper.balance*.15/entry,Math.max(0,equity*.6-gross)/entry,Math.max(0,equity*.35-sameSide)/entry);
+  const qty=Math.min((p.probe?35:100)/entry,paper.balance*(p.probe?.00075:.0025)/(entry*(p.risk+COST)),paper.balance*.15/entry,Math.max(0,equity*.6-gross)/entry,Math.max(0,equity*.35-sameSide)/entry);
   if(!Number.isFinite(qty)||qty<=0||qty*entry>Math.min(q.bid*q.bq,q.ask*q.aq))return;
-  paper.open.set(p.s,{institutional:true,side,entry,entryAt:q.t,mature:p.due,risk:p.risk,qty,riskCash:qty*entry*p.risk,last:side===1?q.bid:q.ask,lastAt:q.t,peak:-Infinity,expectedR:p.execEV/p.risk,fundingTime:p.next,horizon:h,policy:p.policy});
+  paper.open.set(p.s,{institutional:true,side,entry,entryAt:q.t,mature:p.due,risk:p.risk,qty,riskCash:qty*entry*p.risk,last:side===1?q.bid:q.ask,lastAt:q.t,peak:-Infinity,expectedR:p.probe?null:p.execEV/p.risk,fundingTime:p.next,horizon:h,policy:p.policy});
   paper.counters.opened++;log('INFO','TRADE',p.s+' institutional '+(side===1?'LONG':'SHORT')+' open | horizon '+h+'m | policy '+p.policy);persist();
  };
  shadow.onQuote=q=>{

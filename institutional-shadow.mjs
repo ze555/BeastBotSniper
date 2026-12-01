@@ -40,6 +40,15 @@ export function exitRule(side,entry,quote,risk,peak,due,now,fundingTime){
 export function eligible(z){
  return z.selected>=100&&z.evalBlocks>=20&&z.netUSD100>0&&z.stressUSD100>0&&z.profitFactor!==null&&z.profitFactor>=1.2&&z.blockMeanLowerBps>0;
 }
+// Separate forward paper experiment; never treat a failed historical policy as profitable.
+export function activeOpportunity(c){
+ const {ret,sigma,spread,cvd,imb,ofi,depthImbalance,depthUSD,btcRet}=c;
+ if(![ret,sigma,spread,cvd,imb,ofi,depthImbalance,depthUSD,btcRet].every(f)||spread>.0015||depthUSD<2500)return null;
+ const side=Math.sign(ret),move=Math.abs(ret);
+ if(!side||move<Math.max(.003,1.25*sigma*Math.sqrt(5))||move>Math.max(.035,5*sigma*Math.sqrt(5)))return null;
+ if(side*cvd<.12||side*depthImbalance<.035||side*(imb+ofi)<0||side*btcRet<-.004)return null;
+ return {side,name:'ACTIVE_FLOW_PROBE',riskScale:.30};
+}
 export class InstitutionalShadow{
  constructor(saved=null){this.models=Object.fromEntries(H.map(h=>[h,[zero(),zero()]]));this.pending=new Map();this.quotes=new Map();this.funding=new Map();this.liq=new Map();this.depths=new Map();this.oi=new Map();this.crossOI=new Map();this.allowed=new Set();this.liquidationFeedAt=0;this.vol=new Map();this.ofi=new Map();this.btc=null;this.count={quotes:0,mark:0,liquidation:0,features:0,missing:0,fundingCross:0,depth:0,oi:0,decisions:0,eligible:0};this.dirty=[];this.lab=new ResearchLab(saved?.research);if(saved?.version===2){this.models={...this.models,...saved.models};this.count={...this.count,...saved.count};}}
  setUniverse(list){this.allowed=new Set(list);}
@@ -71,12 +80,12 @@ export class InstitutionalShadow{
  const candidates=[];for(const h of H){const k=symbol+':'+h,p=this.pending.get(k);if(p){if(now>(p.due||p.t)+15000){this.pending.delete(k);this.count.missing++;}else continue;}
  const m=this.models[h],ready=!!x&&m.every(z=>z.n>=200&&z.blocks.length>=8),pred=ready?m.map(z=>dot(z.w,x)/100):null,side=pred&&Math.max(...pred)>.001?(pred[0]>=pred[1]?1:-1):0;
  const risk=Math.max(.006,Math.min(.035,2*sigma*Math.sqrt(h)));
- const context={ret,sigma,spread,cvd,imb,ofi,funding:u.rate,basis:u.basis,depthImbalance:depthOk?depth.imb:null,depthUSD:depthOk?depth.liquidity:null,oi:oiOk?oi.value:null,oiDelta:oiOk?oi.delta:null,liquidationObserved:liq,crossOI:(()=>{const v=this.crossOI.get(symbol);return v&&now-v.oldestAt<35*M?v:null;})()};
+ const context={ret,sigma,spread,cvd,imb,ofi,btcRet:this.btc.ret,funding:u.rate,basis:u.basis,depthImbalance:depthOk?depth.imb:null,depthUSD:depthOk?depth.liquidity:null,oi:oiOk?oi.value:null,oiDelta:oiOk?oi.delta:null,liquidationObserved:liq,crossOI:(()=>{const v=this.crossOI.get(symbol);return v&&now-v.oldestAt<35*M?v:null;})()};
  const policies=signals(context,pred),choice=this.lab.choose(policies,h,now);
  const pending={s:symbol,t:now,x,entry:null,next:u.next,side,pred,risk,execute:false,context,candidates:policies};
- this.pending.set(k,pending);if(choice)candidates.push({h,p:pending,choice,ev:choice.stat.expectedNet});
+ this.pending.set(k,pending);if(choice)candidates.push({h,p:pending,choice,ev:choice.stat.expectedNet});else if(this.activePaper&&h===15){const probe=activeOpportunity(context);if(probe)candidates.push({h,p:pending,choice:probe,ev:null});}
  }this.count.decisions++;
- if(candidates.length){const best=candidates.sort((a,b)=>b.ev-a.ev)[0];best.p.execute=true;best.p.execSide=best.choice.side;best.p.execEV=best.ev;best.p.policy=best.choice.name;this.count.eligible++;}
+ if(candidates.length){const best=candidates.sort((a,b)=>(b.ev??-1)-(a.ev??-1))[0];best.p.execute=true;best.p.execSide=best.choice.side;best.p.execEV=best.ev;best.p.policy=best.choice.name;best.p.probe=best.ev===null;this.count.eligible++;}
  
  }
  learn(h,p,y,t){const block=Math.floor(t/(h*M));this.lab.observe(h,p,y,t);
@@ -101,6 +110,8 @@ export function selfTest(){
  for(let t=now+11000;t<now+301000;t+=10000)m.quote({...q,E:t},t);m.quote({...q,E:now+301000,b:'101',a:'101.2'},now+301000);assert.equal(m.models[5][0].n,1);assert.equal(m.models[5][0].selected,0);
  assert.equal(new InstitutionalShadow(JSON.parse(JSON.stringify(m.snapshot()))).models[5][0].n,1);
  assert.equal(oiUpdate(null,{time:now,openInterest:'5'},now).delta,null);assert(oiUpdate({t:now-M,value:5},{time:now,openInterest:'6'},now).delta>0);assert.equal(parseDepth({e:'depthUpdate',s:'BTCUSDT',E:now,b:[],a:[]},now),null);assert.equal(eligible({selected:99}),false);assert.equal(exitRule(1,100,{bid:98,ask:98.1},.01,0,now+M,now,now+2*M).reason,'VOLATILITY_STOP');
+ const c={ret:.006,sigma:.001,spread:.0005,cvd:.25,imb:.2,ofi:.1,depthImbalance:.1,depthUSD:5000,btcRet:0};
+ assert.equal(activeOpportunity(c).side,1);assert.equal(activeOpportunity({...c,ret:-.006,cvd:-.25,imb:-.2,ofi:-.1,depthImbalance:-.1}).side,-1);assert.equal(activeOpportunity({...c,spread:.01}),null);assert.equal(activeOpportunity({...c,cvd:-.2}),null);
  console.log('Institutional shadow self-test PASS: quote freshness, executable cost, causal labels, restoration');
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)selfTest();
