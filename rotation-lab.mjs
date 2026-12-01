@@ -1392,12 +1392,13 @@ async function live() {
     ? process.env.ROT_SYMBOLS.split(',').map(s => s.trim().toUpperCase()).filter(Boolean)
     : DEFAULT_HISTORY_SYMBOLS;
   const book = new PaperBook({ startUsd: START_USD, symbols });
-  let lastMessage = 0, errors = 0, backtest_ = null, volTarget_ = null;
+  let lastMessage = 0, errors = 0, backtest_ = null, volTarget_ = null, gridMeasure_ = null;
 
   const snapshot = () => ({
     ...book.stats(),
     backtest: backtest_,
     volTarget: volTarget_,
+    gridMeasure: gridMeasure_,
     market: {
       symbols: symbols.length,
       lastMessageAt: lastMessage ? new Date(lastMessage).toISOString() : null,
@@ -1450,6 +1451,28 @@ async function live() {
         }])),
       };
     } catch (e) { console.error('VT_BACKTEST failed:', e.message); }
+  }
+
+  // Independent check on the AMIT grid engine's central inequality: does the
+  // harvest cover the unrealised loss on frozen inventory? Off unless asked.
+  if (Number(process.env.GM_DAYS || 0) > 0) {
+    try {
+      const { measure } = await import('./grid-measure.mjs');
+      const g = await measure({});
+      gridMeasure_ = {
+        days: g.days, split: g.split, summary: g.summary,
+        perSymbol: Object.fromEntries(Object.entries(g.perSymbol).map(([k, x]) => [k, {
+          market: x.market, priceChangePct: x.whole.priceChangePct,
+          returnPct: x.whole.returnPct, holdReturnPct: x.whole.holdReturnPct,
+          harvestUsd: x.whole.harvestUsd, frozenLossUsd: x.whole.frozenLossUsd,
+          netUsd: x.whole.netUsd, inequalityHolds: x.whole.inequalityHolds,
+          winRate: x.whole.winRate, roundTrips: x.whole.roundTrips,
+          freezes: x.whole.freezes, recoveries: x.whole.recoveries,
+          blockedSells: x.whole.blockedSells, maxDrawdownPct: x.whole.maxDrawdownPct,
+          periods: x.periods.map(pp => ({ net: pp.netUsd, holds: pp.inequalityHolds })),
+        }])),
+      };
+    } catch (e) { console.error('GM failed:', e.message); }
   }
 
   function connect(group) {
