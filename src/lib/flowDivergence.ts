@@ -26,8 +26,8 @@ export function relativeRank(symbol:string,value:number,reference:ReadonlyMap<st
   const below=values.filter(v=>v<value).length,equal=values.filter(v=>v===value).length;
   return (below+(equal+1)/2)/values.length;
 }
-export type FlowSignal=BidirectionalSignal&{flowRank:number;flow3h:number;ema12:number;relativeVolume:number};
-export function evaluateFlowDivergence(rows:StrongFlowBar[],rank:number,now=Date.now()):FlowSignal|null{
+export type FlowSignal=BidirectionalSignal&{flowRank:number;flow3h:number;ema12:number;relativeVolume:number;entryFamily?:"HOUR_CONTINUATION"};
+export function evaluateFlowDivergence(rows:StrongFlowBar[],rank:number,now=Date.now(),includeContinuation=false):FlowSignal|null{
   const end=closedHour(now);
   if(now-end>FLOW_VALID_MS||!validHourRows(rows,end)||!Number.isFinite(rank)||rank<0||rank>1)return null;
   const b=rows.at(-1)!,pc=rows.at(-2)!,tail=rows.slice(-3);
@@ -41,10 +41,16 @@ export function evaluateFlowDivergence(rows:StrongFlowBar[],rank:number,now=Date
   // Long warm-up from exchange history; 200 bars makes initialization negligible.
   let ema=rows[0].close;for(const x of rows.slice(1)){if(!Number.isFinite(x.close)||x.close<=0)return null;ema+=(2/13)*(x.close-ema);}
   const loc=(b.close-b.low)/(b.high-b.low);
-  const pass=(s:number)=>s*f3>.12&&s*delta>.06&&rvol>1.3&&s*ret3<.005&&(s===1?loc:1-loc)>.55&&s*ret>0&&(s===1?rank:1-rank)>.35&&s*(b.close-ema)<atr&&s*(b.close-ema)>-2*atr;
-  const long=pass(1),short=pass(-1);if(long===short)return null;
-  const side=long?"LONG":"SHORT",sg=long?1:-1;
-  return {side,signalOpenTime:b.openTime,signalCloseTime:b.closeTime,signalClose:b.close,atr14:atr,rvol,delta,flow5:NaN,flow15:NaN,trend15:NaN,trend60:ret,setupType:"TREND_PULLBACK",regime:long?"TREND_UP":"TREND_DOWN",phase:long?"TREND_UP_CONTINUATION":"TREND_DOWN_CONTINUATION",stopAtr:FLOW_STOP_ATR,targetR:FLOW_TARGET_R,maxHoldMs:FLOW_MAX_HOLD_MS,flowRank:rank,flow3h:f3,ema12:ema,relativeVolume:rvol,evidence:{closeQuality:sg===1?loc:1-loc,flow3:NaN,flow5:NaN,flow15:NaN,trend15:NaN,trend60:ret,rvol,priorImpulsePct:ret3,reason:"FLOW_PRICE_DIVERGENCE_1H"}};
+  const quality=(s:number)=>s*f3>.12&&s*delta>.06&&rvol>1.3&&(s===1?loc:1-loc)>.55&&s*ret>0&&(s===1?rank:1-rank)>.35&&s*(b.close-ema)<atr&&s*(b.close-ema)>-2*atr;
+  const pass=(s:number)=>s*ret3<.005&&quality(s);
+  const long=pass(1),short=pass(-1);
+  const previous=rows.slice(-7,-1);
+  const continuation=(s:number)=>includeContinuation&&s*ret3>=.005&&quality(s)&&
+    (s===1?b.close>Math.max(...previous.map(x=>x.high)):b.close<Math.min(...previous.map(x=>x.low)));
+  const extension=(!long&&!short) ? (continuation(1)?1:continuation(-1)?-1:0) : 0;
+  if(long===short&&!extension)return null;
+  const side=long||extension===1?"LONG":"SHORT",sg=side==="LONG"?1:-1;
+  return {side,...(extension?{entryFamily:"HOUR_CONTINUATION" as const}:{}),signalOpenTime:b.openTime,signalCloseTime:b.closeTime,signalClose:b.close,atr14:atr,rvol,delta,flow5:NaN,flow15:NaN,trend15:NaN,trend60:ret,setupType:"TREND_PULLBACK",regime:long?"TREND_UP":"TREND_DOWN",phase:long?"TREND_UP_CONTINUATION":"TREND_DOWN_CONTINUATION",stopAtr:FLOW_STOP_ATR,targetR:FLOW_TARGET_R,maxHoldMs:FLOW_MAX_HOLD_MS,flowRank:rank,flow3h:f3,ema12:ema,relativeVolume:rvol,evidence:{closeQuality:sg===1?loc:1-loc,flow3:NaN,flow5:NaN,flow15:NaN,trend15:NaN,trend60:ret,rvol,priorImpulsePct:ret3,reason:extension?"FLOW_HOUR_CONTINUATION":"FLOW_PRICE_DIVERGENCE_1H"}};
 }
 export function flowCostGate(entry:number,dist:number,spread:number,fee:number,slip:number){
   return [entry,dist,spread,fee,slip].every(Number.isFinite)&&entry>0&&dist>0&&spread>=0&&fee>=0&&slip>=0&&dist/entry<=.08&&(spread+2*(fee+slip))*entry/dist<=.28;

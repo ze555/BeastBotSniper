@@ -14,7 +14,7 @@ import { adaptiveStopCandidate } from "./adaptiveRegimeStrategy.js";
 import {bidirectionalProfitStop,BIDIRECTIONAL_REVISION,type BidirectionalSignal} from "./bidirectionalRegimeEngine.js";
 import {validQuote} from "./tradingIntegrity.js";
 import { evaluateReversal } from "./institutionalReversal.js";
-import { assessTrialEntry } from "./trialConfluenceFeed.js";
+import { assessTrialEntry, confluenceTrialEnabled } from "./trialConfluenceFeed.js";
 import { observeTrialReversal, completeShadowPair } from "./reversalShadowObserver.js";
 import {persistSnapshot,persistenceStatus,persistReplayEvent,rotatePaperRun,type ReplayKind} from "./durableStore.js";
 import { costAwareProfitLock } from "./entryExitSafeguards.js";
@@ -271,7 +271,7 @@ export function getStats(){
     })(),
     rules:{signalFamilies:["EXPLOSION_UP","COLLAPSE_DOWN","UPTREND_CORRECTION_SHORT","DOWNTREND_CORRECTION_LONG"],
       uniqueUnderlyingExposure:true,existingRiskLimitUnchanged:true},
-    diagnostics,pendingCandidates:pendingSignals.size,
+    diagnostics,pendingCandidates:pendingSignals.size+trialWatch.size,
     executionQuotes:executionQuoteHealth(),
     institutionalMonitor:{...institutionalHealth(),...reversalDiagnostics,enabled:liveWebsocketEnabled},
     balance:virtualBalance,initialBalance:initialVirtualBalance,
@@ -387,7 +387,7 @@ async function completePaperRollover(){
       diagnostics:{opened:0,quoteErrors:0,scanErrors:0,depthErrors:0,openInterestErrors:0,rateLimitEvents:0,protectionCycles:0,lastProtectionAt:0,lastReason:"",reasons:{},quoteErrorReasons:{},candidatesStaged:0,candidatesConfirmed:0},
       reversalDiagnostics:{observations:0,warnings:0,earlyExits:0,incomplete:0}};
     const boundaries=await rotatePaperRun(old,fresh);
-    restoreEngineState({...fresh,...boundaries});evaluated15m.clear();rankReference.clear();rankBars.clear();rankHour=0;completedHour=0;rankFrozen=false;
+    restoreEngineState({...fresh,...boundaries});evaluated15m.clear();trialWatch.clear();rankReference.clear();rankBars.clear();rankHour=0;completedHour=0;rankFrozen=false;
     addLog("Archived previous PAPER run; started "+id+" at $"+initialVirtualBalance,"success");
     if(institutionalMonitoringEnabled)syncMarketSubscriptions();
   }catch(e:any){rolloverError=String(e?.message||e);addLog("Archive/reset failed; old account preserved: "+rolloverError,"error");}
@@ -459,11 +459,33 @@ async function fetchClosedOneMinuteBars(symbol:string,interval:"1m"|"15m"|"1h"="
   // Binance includes a still-forming final candle: using it suppresses valid closed-bar signals.
   return closedCandles(bars);
 }
+// Lab-only watch: retry spot evidence on a newly closed minute, never extend
+// the original hourly expiry or retry price, position or risk rejections.
+const trialWatch=new Map<string,{signal:FlowSignal;bars:StrongFlowBar[];minute:number}>();
+function rememberTrialWatch(symbol:string,signal:FlowSignal,bars:StrongFlowBar[],minute:number){
+  if(trialWatch.size<48||trialWatch.has(symbol))trialWatch.set(symbol,{signal,bars,minute});
+}
+async function refreshTrialWatch(hour:number){
+  const minute=Math.floor(Date.now()/60_000);
+  for(const [symbol, c] of trialWatch){
+    if(c.signal.signalCloseTime!==hour||Date.now()-hour>FLOW_VALID_MS){trialWatch.delete(symbol);continue;}
+    if(!active||rolling||rolloverPending)return;
+    if(c.minute>=minute)continue;
+    trialWatch.delete(symbol);await executeFlowSignal(symbol,c.signal,c.bars);
+  }
+}
 /** Single active entry engine. Live book/OI are monitored independently, not used as untested vetoes. */
 async function executeFlowSignal(symbol:string,signal:FlowSignal,bars:StrongFlowBar[]){
   if(entryBlocked()||hasUnderlyingOpen(symbol)||lastSignalTime.get(symbol)===signal.signalCloseTime||Date.now()-signal.signalCloseTime>FLOW_VALID_MS)return;
+  const minute=Math.floor(Date.now()/60_000);
   const confluence=await assessTrialEntry(symbol,signal.side);
-  if(!confluence.allow){audit(symbol,signal.side,"TRIAL_"+confluence.reason,false);return;}
+  if(!confluence.allow){
+    audit(symbol,signal.side,"TRIAL_"+confluence.reason,false);
+    if(confluenceTrialEnabled&&Date.now()-signal.signalCloseTime<FLOW_VALID_MS&&
+       ["BREAK_RETEST_NOT_CONFIRMED","SPOT_FLOW_NOT_SUPPORTING","BREAK_VOLUME_NOT_SUPPORTING","SPOT_BUDGET_WAIT","SPOT_STALE_OR_INCOMPLETE","SPOT_INSUFFICIENT_TRADES"].includes(confluence.reason))
+      rememberTrialWatch(symbol,signal,bars,minute);
+    return;
+  }
   let quote;
   try{quote=await fetchExecutionQuote(symbol,3000);}
   catch(e:any){diagnostics.quoteErrors++;audit(symbol,signal.side,"FLOW_QUOTE_UNAVAILABLE",false);return;}
@@ -486,14 +508,14 @@ async function executeFlowSignal(symbol:string,signal:FlowSignal,bars:StrongFlow
     entryTime:new Date().toISOString(),entrySignalTime:signal.signalCloseTime,entryTiming:extractEntryTiming(),
     marketRegimeContext:{...extractMarketRegimeContext({rvol:signal.rvol,atr14:signal.atr14,atr20:signal.atr14}),strategy_regime:signal.regime},
     strategyRevision:FLOW_REVISION,executionMode:"PAPER",timeframe:"1h",phase:signal.phase,signalEvidence:{...signal.evidence,flow3h:signal.flow3h,flowRank:signal.flowRank,ema12:signal.ema12,confluence},
-    setupType:signal.setupType,setupLabel:"FLOW_PRICE_DIVERGENCE_B",grade:"FLOW_PRICE_DIVERGENCE",marketRegime:signal.regime,maxHoldMs:FLOW_MAX_HOLD_MS,targetR,
+    setupType:signal.setupType,setupLabel:signal.entryFamily??"FLOW_PRICE_DIVERGENCE_B",grade:"FLOW_PRICE_DIVERGENCE",marketRegime:signal.regime,maxHoldMs:FLOW_MAX_HOLD_MS,targetR,
     atr:signal.atr14,highestPrice:entry,lowestPrice:entry,currentPrice:entry,candlesBeforeEntry:formatCandles(bars,40),
     priceData:{rvol:signal.rvol,atr14:signal.atr14,delta:signal.delta,flow3h:signal.flow3h,flowRank:signal.flowRank,bookSpread:spread},
     whaleData:{scenario:"FLOW_PRICE_DIVERGENCE_B"},reasoning:{flow:{state:"CLOSED_1H_TAKER_FLOW"},timingGate:{state:"FLOW_DIRECT_ENTRY"}},
     entryFeeRate:feeRate,entrySlippageRate:slippageRate};
   activeTrades.push(t);lastSignalTime.set(symbol,signal.signalCloseTime);
   if(institutionalMonitoringEnabled)syncMarketSubscriptions();
-  diagnostics.opened++;registerTradeForDirectionTracking(t);audit(symbol,signal.side,"FLOW_DIVERGENCE_OPEN",true);
+  diagnostics.opened++;registerTradeForDirectionTracking(t);audit(symbol,signal.side,signal.entryFamily?"FLOW_HOUR_CONTINUATION_OPEN":"FLOW_DIVERGENCE_OPEN",true);
   addLog("PAPER FLOW "+signal.side+" "+symbol+" opened at "+entry+"; target 1.2R","success");
   archive("paper_trade_open",symbol,{trade:{...t},feeRate,slippageRate,accountBalance:virtualBalance,sourceSignalTime:signal.signalCloseTime},tradeArchiveId(t),Date.parse(t.entryTime));
   persistEngineSnapshot();
@@ -508,9 +530,12 @@ export function mayStageFollowupSignal(previousCloseMs:number|null,nextCloseMs:n
 async function scanEntries(){
   if(!active||rolloverPending||rolling||scanning||Date.now()<scanBackoffUntil||!isStrongFlowTradingHour(new Date(),tradingSchedule))return;
   const hour=closedHour(Date.now());
-  if(Date.now()-hour>FLOW_VALID_MS||completedHour===hour)return;
+  const mayScan=Date.now()-hour<=FLOW_VALID_MS&&completedHour!==hour;
+  if(!mayScan&&!trialWatch.size)return;
   scanning=true;
   try{
+    if(trialWatch.size)await refreshTrialWatch(hour);
+    if(!mayScan||Date.now()-hour>FLOW_VALID_MS)return;
     resetDailyStatsIfNeeded();await updateUniverse();
     if(rankHour!==hour){rankHour=hour;rankFrozen=false;rankReference.clear();rankBars.clear();currentBatchIndex=0;scanPassStartedAt=Date.now();scanPassAttempted.clear();scanPassSucceeded.clear();}
     // Reference cohort is the actual research universe. Missing symbols are not imputed.
@@ -544,8 +569,8 @@ async function scanEntries(){
         if(evaluated15m.get(symbol)===hour)continue;
         evaluated15m.set(symbol,hour);
         const rank=relativeRank(symbol,ret,rankReference);if(rank===null)continue;
-        const signal=evaluateFlowDivergence(bars,rank);
-        if(signal){diagnostics.candidatesStaged++;archive("signal_candidate",symbol,{signal,bars:bars.slice(-26),referenceCoverage:rankReference.size,stage:"FLOW_CLOSED_1H",outOfResearchUniverse:!FLOW_REFERENCE_SYMBOLS.includes(symbol)},undefined,signal.signalCloseTime);
+        const signal=evaluateFlowDivergence(bars,rank,Date.now(),confluenceTrialEnabled);
+        if(signal){diagnostics.candidatesStaged++;if(signal.entryFamily)diagnostics.reasons.FLOW_HOUR_CONTINUATION_CANDIDATE=(diagnostics.reasons.FLOW_HOUR_CONTINUATION_CANDIDATE??0)+1;archive("signal_candidate",symbol,{signal,bars:bars.slice(-26),referenceCoverage:rankReference.size,stage:"FLOW_CLOSED_1H",outOfResearchUniverse:!FLOW_REFERENCE_SYMBOLS.includes(symbol)},undefined,signal.signalCloseTime);
           diagnostics.candidatesConfirmed++;await executeFlowSignal(symbol,signal,bars);}
       }
     }
