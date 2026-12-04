@@ -12,7 +12,8 @@ import { fetchExecutionQuote, syncExecutionQuoteSymbols, executionQuoteHealth } 
 import { markTrade, closedCandles, tightenStop } from "./tradingIntegrity.js";
 import { adaptiveStopCandidate } from "./adaptiveRegimeStrategy.js";
 import {bidirectionalProfitStop,BIDIRECTIONAL_REVISION,type BidirectionalSignal} from "./bidirectionalRegimeEngine.js";
-import {validQuote} from "./tradingIntegrity.js";
+import {validQuote,type Quote} from "./tradingIntegrity.js";
+import {advisoryAcceptSignal,advisoryEnter,advisoryProtect,advisoryReject,advisoryClose,newAdvisoryBook,type AdvisoryBook,type SpotObservation} from "./advisoryPaper.js";
 import { evaluateReversal } from "./institutionalReversal.js";
 import { assessTrialEntry, confluenceTrialEnabled } from "./trialConfluenceFeed.js";
 import { observeTrialReversal, completeShadowPair } from "./reversalShadowObserver.js";
@@ -43,6 +44,8 @@ import {
   logTradeJourneySnapshot, logTradeDecision, logInstitutionalEvidence, setResearchRun
 } from "./researchLogger.js";
 
+let advisoryBook:AdvisoryBook|null=null,advisoryProtecting=false;
+const advisoryBars=new Map<string,StrongFlowBar[]>();
 const FAPI = "https://fapi.binance.com";
 const MAX_DAILY_LOSS = 0.04;
 const SCAN_INTERVAL_MS = 15_000;
@@ -199,7 +202,7 @@ export function engineStateSnapshot(){
     tradingSchedule:{...tradingSchedule},haltProfitEnabled,haltProfitTarget,
     haltLossEnabled,haltLossTarget,dayKey,today:{...today},
     todayRiskStrategyRevision:ADAPTIVE_STRATEGY_ID,
-    activeTrades,closedTrades,logs:logs.slice(0,200),audits:audits.slice(0,200),
+    advisoryBook,activeTrades,closedTrades,logs:logs.slice(0,200),audits:audits.slice(0,200),
     lastSignalTime:[...lastSignalTime],pendingSignals:[...pendingSignals],
     cooldownUntil:[...cooldownUntil],diagnostics:{...diagnostics},
     reversalDiagnostics:{...reversalDiagnostics}};
@@ -212,6 +215,7 @@ export function restoreEngineState(s:any){
      !Array.isArray(s.activeTrades)||!Array.isArray(s.closedTrades))
     throw Error("Invalid PAPER balance or trade collection in durable snapshot");
   virtualBalance=s.virtualBalance;initialVirtualBalance=s.initialVirtualBalance;
+  advisoryBook=confluenceTrialEnabled&&s.advisoryBook?.mode==="PAPER_ONLY"?s.advisoryBook:null;
   runId=typeof s.runId==="string"?s.runId:null;runStartedAt=s.runStartedAt||null;
   runRevision=s.runRevision||s.revision||ADAPTIVE_STRATEGY_ID;runBuildId=s.runBuildId||runRevision;
   archiveOnUpdate=s.archiveOnUpdate!==false;rolloverPending=s.rolloverPending===true;
@@ -360,6 +364,7 @@ export async function requestNewPaperRun(expectedRunId?:string|null){
 }
 export async function initializePaperRun(saved:any){
   if(!persistenceStatus().enabled)return;
+  if(confluenceTrialEnabled&&!advisoryBook)advisoryBook=newAdvisoryBook(initialVirtualBalance);
   if(!saved){
     runId=crypto.randomUUID();runStartedAt=new Date().toISOString();runRevision=ADAPTIVE_STRATEGY_ID;runBuildId=buildId;
     setResearchRun(runId);persistEngineSnapshot();return;
@@ -369,6 +374,11 @@ export async function initializePaperRun(saved:any){
   // This one-time storage-only upgrade must not reset an existing account or its
   // cooldowns on deploy. Preserve explicit pending resets and future update policy.
   if(runId&&!rolloverPending&&saved.storagePolicy!=="trade-ledger-only-v1"&&saved.revision===ADAPTIVE_STRATEGY_ID){
+    runBuildId=buildId;persistEngineSnapshot();return;
+  }
+  // This add-on does not change the strict engine. Keep the strict ledger and
+  // run start on the one-time upgrade from its known deployed parent.
+  if(confluenceTrialEnabled&&runId&&!rolloverPending&&saved.runBuildId==="6cedab1c150e01680f1e2916209cb668f5430204"){
     runBuildId=buildId;persistEngineSnapshot();return;
   }
   if(!runId||(archiveOnUpdate&&runBuildId!==buildId))rolloverPending=true;
@@ -475,10 +485,12 @@ async function refreshTrialWatch(hour:number){
   }
 }
 /** Single active entry engine. Live book/OI are monitored independently, not used as untested vetoes. */
-async function executeFlowSignal(symbol:string,signal:FlowSignal,bars:StrongFlowBar[]){
+async function executeFlowSignal(symbol:string,signal:FlowSignal,bars:StrongFlowBar[],
+  evidence?:(spot:SpotObservation,quote?:Quote)=>void){
   if(entryBlocked()||hasUnderlyingOpen(symbol)||lastSignalTime.get(symbol)===signal.signalCloseTime||Date.now()-signal.signalCloseTime>FLOW_VALID_MS)return;
   const minute=Math.floor(Date.now()/60_000);
   const confluence=await assessTrialEntry(symbol,signal.side);
+  evidence?.({allow:confluence.allow,reason:confluence.reason});
   if(!confluence.allow){
     audit(symbol,signal.side,"TRIAL_"+confluence.reason,false);
     if(confluenceTrialEnabled&&Date.now()-signal.signalCloseTime<FLOW_VALID_MS&&
@@ -490,6 +502,7 @@ async function executeFlowSignal(symbol:string,signal:FlowSignal,bars:StrongFlow
   try{quote=await fetchExecutionQuote(symbol,3000);}
   catch(e:any){diagnostics.quoteErrors++;audit(symbol,signal.side,"FLOW_QUOTE_UNAVAILABLE",false);return;}
   if(!validQuote(quote)||Date.now()-quote.time>3000||Date.now()-signal.signalCloseTime>FLOW_VALID_MS){audit(symbol,signal.side,"FLOW_QUOTE_STALE",false);return;}
+  evidence?.({allow:confluence.allow,reason:confluence.reason},quote);
   const sign=signal.side==="LONG"?1:-1,raw=sign===1?quote.ask:quote.bid;
   const entry=raw*(1+sign*slippageRate),dist=signal.atr14*signal.stopAtr,spread=(quote.ask-quote.bid)/((quote.ask+quote.bid)/2);
   const gate=flowCostGate(raw,dist,spread,feeRate,slippageRate);
@@ -519,6 +532,51 @@ async function executeFlowSignal(symbol:string,signal:FlowSignal,bars:StrongFlow
   addLog("PAPER FLOW "+signal.side+" "+symbol+" opened at "+entry+"; target 1.2R","success");
   archive("paper_trade_open",symbol,{trade:{...t},feeRate,slippageRate,accountBalance:virtualBalance,sourceSignalTime:signal.signalCloseTime},tradeArchiveId(t),Date.parse(t.entryTime));
   persistEngineSnapshot();
+}
+export function getAdvisoryPaper(){
+  const b=advisoryBook;
+  return b?{...b,policy:"SPOT_ADVISORY_V1",spotEntryRequired:false,
+    persisted:true,positions:b.open,unrealizedNet:b.open.reduce((n,t)=>n+t.pnl,0),
+    buildId,fees:"round-trip fees and configured slippage; funding excluded"}:
+    {mode:"PAPER_ONLY",enabled:false,reason:"TRIAL_AND_DURABLE_STORAGE_REQUIRED"};
+}
+async function executePairedCandidate(symbol:string,signal:FlowSignal,bars:StrongFlowBar[]){
+  const b=advisoryBook;
+  if(!b){await executeFlowSignal(symbol,signal,bars);return;}
+  let spot:SpotObservation={allow:null,reason:"SPOT_NOT_EVALUATED_BY_STRICT"};
+  let shared:Quote|undefined;
+  await executeFlowSignal(symbol,signal,bars,(obs,q)=>{spot=obs;if(q)shared=q;});
+  if(!active||rolling||rolloverPending||!advisoryAcceptSignal(b,symbol,signal))return;
+  let quote:Quote;
+  try{quote=shared&&validQuote(shared)&&Date.now()-shared.time<=3000?shared:await fetchExecutionQuote(symbol,3000);}
+  catch{advisoryReject(b,"QUOTE_UNAVAILABLE");return;}
+  if(!active||rolling||rolloverPending||b!==advisoryBook)return;
+  advisoryEnter(b,symbol,signal,quote,spot,{fee:feeRate,slip:slippageRate,
+    maxOpen:Math.min(maxOpenTrades,STRONG_FLOW_MAX_CONCURRENT),dailyCapFraction:MAX_DAILY_LOSS,riskFraction:ADAPTIVE_RISK_FRACTION,
+    haltProfit:haltProfitEnabled?haltProfitTarget:null,haltLoss:haltLossEnabled?haltLossTarget:null});
+  persistEngineSnapshot();
+}
+async function protectAdvisoryPaper(){
+  const b=advisoryBook;
+  if(!b||advisoryProtecting||rolling||!b.open.length)return;
+  advisoryProtecting=true;
+  try{
+    await Promise.allSettled([...b.open].map(async t=>{
+      const q=await fetchExecutionQuote(t.symbol,5000);
+      advisoryProtect(b,t,q);
+      if(t.exitTime){advisoryBars.delete(t.symbol);return;}
+      const now=Date.now(),newMinute=now-(t.lastFlowCheckAt||0)>=60_000||!advisoryBars.has(t.symbol);
+      if(newMinute&&now>=scanBackoffUntil&&now-(t.lastFlowCheckAt||0)>=60_000){
+        t.lastFlowCheckAt=now;advisoryBars.set(t.symbol,await fetchClosedOneMinuteBars(t.symbol));
+      }
+      const bars=advisoryBars.get(t.symbol);
+      if(!bars||bars.length<5||!(liveWebsocketEnabled?now-(t.lastMarketDecisionAt||0)>=10_000:newMinute))return;
+      t.lastMarketDecisionAt=now;
+      const r=await observeTrialReversal(t,bars,q,t.entryFeeRate,t.entrySlippageRate,"advisory");
+      if(r&&!t.exitTime){advisoryClose(b,t,r);advisoryBars.delete(t.symbol);}
+    }));
+    persistEngineSnapshot();
+  }finally{advisoryProtecting=false;}
 }
 /** A resolved candidate must not swallow a DIFFERENT fresh closed-minute
  * signal. Every new candidate still waits for independent next-minute evidence.
@@ -571,7 +629,7 @@ async function scanEntries(){
         const rank=relativeRank(symbol,ret,rankReference);if(rank===null)continue;
         const signal=evaluateFlowDivergence(bars,rank,Date.now(),confluenceTrialEnabled);
         if(signal){diagnostics.candidatesStaged++;if(signal.entryFamily)diagnostics.reasons.FLOW_HOUR_CONTINUATION_CANDIDATE=(diagnostics.reasons.FLOW_HOUR_CONTINUATION_CANDIDATE??0)+1;archive("signal_candidate",symbol,{signal,bars:bars.slice(-26),referenceCoverage:rankReference.size,stage:"FLOW_CLOSED_1H",outOfResearchUniverse:!FLOW_REFERENCE_SYMBOLS.includes(symbol)},undefined,signal.signalCloseTime);
-          diagnostics.candidatesConfirmed++;await executeFlowSignal(symbol,signal,bars);}
+          diagnostics.candidatesConfirmed++;await executePairedCandidate(symbol,signal,bars);}
       }
     }
     lastBatchAttempted=attempted;lastBatchSucceeded=succeeded;
@@ -748,7 +806,7 @@ export function startEngine(){
   syncMarketSubscriptions();
   if(scanTimer)clearInterval(scanTimer);
   if(protectTimer)clearInterval(protectTimer);
-  protectTimer=setInterval(()=>{void runProtectionCycle();},PROTECT_INTERVAL_MS);
+  protectTimer=setInterval(()=>{void runProtectionCycle();void protectAdvisoryPaper();},PROTECT_INTERVAL_MS);
   scanTimer=setInterval(()=>{void runApexLoop();},SCAN_INTERVAL_MS);
   void runApexLoop();
   persistEngineSnapshot();

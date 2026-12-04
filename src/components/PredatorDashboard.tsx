@@ -1,3 +1,4 @@
+import {AdvisoryPaperPanel} from "./AdvisoryPaperPanel";
 import React, { useState, useEffect, useRef } from 'react';
 import { RefreshCw, Activity, Target, TrendingUp, Swords, Play, Square, Terminal, LayoutDashboard, FileText, Settings as SettingsIcon, Save, Download, Database } from 'lucide-react';
 
@@ -381,6 +382,8 @@ export const PredatorDashboard: React.FC = () => {
            )}
          </div>
        )}
+
+       <AdvisoryPaperPanel />
 
        {/* Tabs Navigation */}
        <div className="flex border-b border-slate-800 gap-6 overflow-x-auto custom-scrollbar pb-1">

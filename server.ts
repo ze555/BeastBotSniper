@@ -4,7 +4,7 @@ import path from "path";
 import axios from "axios";
 import { trialConfluenceStatus } from "./src/lib/trialConfluenceFeed.js";
 import { shadowSnapshot } from "./src/lib/reversalShadowObserver.js";
-import { startEngine, getCandidateAudit, getStats, getTrades, getLogs, setActive, isActive, getClosedTrades, updateConfig, resetAccountState,restoreEngineState,persistEngineSnapshot,initializePaperRun,requestNewPaperRun,paperRolloverBusy } from "./src/lib/apexPredator.js";
+import { getAdvisoryPaper, startEngine, getCandidateAudit, getStats, getTrades, getLogs, setActive, isActive, getClosedTrades, updateConfig, resetAccountState,restoreEngineState,persistEngineSnapshot,initializePaperRun,requestNewPaperRun,paperRolloverBusy } from "./src/lib/apexPredator.js";
 import {initializePersistence,restoreSnapshot,flushPersistence,historicalEvents,persistenceStatus,
   replayEvents,replayCoverage,listPaperRuns,getPaperRun,replayRecordedTradeExits,pruneResearchArchiveBatch,type ReplayKind} from "./src/lib/durableStore.js";
 import { isValidStrongFlowTradingSchedule } from "./src/lib/strongFlowStrategy.js";
@@ -110,6 +110,7 @@ async function startServer() {
   });
   app.get("/api/trades/active", (req, res) => res.json(getTrades()));
   app.get("/api/paper/entry-confluence", (_req, res) => res.json(trialConfluenceStatus()));
+  app.get("/api/paper/spot-advisory", (_req, res) => res.json(getAdvisoryPaper()));
   app.get("/api/paper/reversal-shadow", (_req, res) => res.json(shadowSnapshot()));
   app.get("/api/trades/closed", (req, res) => res.json(getClosedTrades()));
   app.get("/api/system/logs", (req, res) => res.json(getLogs()));
