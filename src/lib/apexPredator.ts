@@ -14,6 +14,7 @@ import { adaptiveStopCandidate } from "./adaptiveRegimeStrategy.js";
 import {bidirectionalProfitStop,BIDIRECTIONAL_REVISION,type BidirectionalSignal} from "./bidirectionalRegimeEngine.js";
 import {validQuote} from "./tradingIntegrity.js";
 import { evaluateReversal } from "./institutionalReversal.js";
+import { assessTrialEntry } from "./trialConfluenceFeed.js";
 import { observeTrialReversal, completeShadowPair } from "./reversalShadowObserver.js";
 import {persistSnapshot,persistenceStatus,persistReplayEvent,rotatePaperRun,type ReplayKind} from "./durableStore.js";
 import { costAwareProfitLock } from "./entryExitSafeguards.js";
@@ -461,6 +462,8 @@ async function fetchClosedOneMinuteBars(symbol:string,interval:"1m"|"15m"|"1h"="
 /** Single active entry engine. Live book/OI are monitored independently, not used as untested vetoes. */
 async function executeFlowSignal(symbol:string,signal:FlowSignal,bars:StrongFlowBar[]){
   if(entryBlocked()||hasUnderlyingOpen(symbol)||lastSignalTime.get(symbol)===signal.signalCloseTime||Date.now()-signal.signalCloseTime>FLOW_VALID_MS)return;
+  const confluence=await assessTrialEntry(symbol,signal.side);
+  if(!confluence.allow){audit(symbol,signal.side,"TRIAL_"+confluence.reason,false);return;}
   let quote;
   try{quote=await fetchExecutionQuote(symbol,3000);}
   catch(e:any){diagnostics.quoteErrors++;audit(symbol,signal.side,"FLOW_QUOTE_UNAVAILABLE",false);return;}
@@ -482,7 +485,7 @@ async function executeFlowSignal(symbol:string,signal:FlowSignal,bars:StrongFlow
     be_done:false,micro_banked:false,peak_r:0,pnl:0,realizedPnl:0,totalFees:0,
     entryTime:new Date().toISOString(),entrySignalTime:signal.signalCloseTime,entryTiming:extractEntryTiming(),
     marketRegimeContext:{...extractMarketRegimeContext({rvol:signal.rvol,atr14:signal.atr14,atr20:signal.atr14}),strategy_regime:signal.regime},
-    strategyRevision:FLOW_REVISION,executionMode:"PAPER",timeframe:"1h",phase:signal.phase,signalEvidence:{...signal.evidence,flow3h:signal.flow3h,flowRank:signal.flowRank,ema12:signal.ema12},
+    strategyRevision:FLOW_REVISION,executionMode:"PAPER",timeframe:"1h",phase:signal.phase,signalEvidence:{...signal.evidence,flow3h:signal.flow3h,flowRank:signal.flowRank,ema12:signal.ema12,confluence},
     setupType:signal.setupType,setupLabel:"FLOW_PRICE_DIVERGENCE_B",grade:"FLOW_PRICE_DIVERGENCE",marketRegime:signal.regime,maxHoldMs:FLOW_MAX_HOLD_MS,targetR,
     atr:signal.atr14,highestPrice:entry,lowestPrice:entry,currentPrice:entry,candlesBeforeEntry:formatCandles(bars,40),
     priceData:{rvol:signal.rvol,atr14:signal.atr14,delta:signal.delta,flow3h:signal.flow3h,flowRank:signal.flowRank,bookSpread:spread},
