@@ -14,7 +14,7 @@ import { adaptiveStopCandidate } from "./adaptiveRegimeStrategy.js";
 import {bidirectionalProfitStop,BIDIRECTIONAL_REVISION,type BidirectionalSignal} from "./bidirectionalRegimeEngine.js";
 import {validQuote} from "./tradingIntegrity.js";
 import { evaluateReversal } from "./institutionalReversal.js";
-import { observeShort, completeShadowPair } from "./reversalShadowObserver.js";
+import { observeTrialReversal, completeShadowPair } from "./reversalShadowObserver.js";
 import {persistSnapshot,persistenceStatus,persistReplayEvent,rotatePaperRun,type ReplayKind} from "./durableStore.js";
 import { costAwareProfitLock } from "./entryExitSafeguards.js";
 import { syncInstitutionalSymbols, refreshInstitutionalEvidence, institutionalSnapshot, institutionalHealth } from "./institutionalMarketFeed.js";
@@ -663,7 +663,7 @@ export async function runProtectionCycle(){
              (liveWebsocketEnabled?now-(t.lastMarketDecisionAt||0)>=10_000:newMinute)){
             t.lastMarketDecisionAt=now;
             if(t.strategyRevision===FLOW_REVISION){
-              const trialExit=await observeShort(t,t.reversalBars,q,t.entryFeeRate??feeRate,t.entrySlippageRate??slippageRate).catch(()=>undefined);
+              const trialExit=await observeTrialReversal(t,t.reversalBars,q,t.entryFeeRate??feeRate,t.entrySlippageRate??slippageRate).catch(()=>undefined);
               if(trialExit&&!t.exitTime){closeFull(t,trialExit);return;}
             }
             const context=institutionalSnapshot(t.symbol,now);
