@@ -14,6 +14,7 @@ import { adaptiveStopCandidate } from "./adaptiveRegimeStrategy.js";
 import {bidirectionalProfitStop,BIDIRECTIONAL_REVISION,type BidirectionalSignal} from "./bidirectionalRegimeEngine.js";
 import {validQuote} from "./tradingIntegrity.js";
 import { evaluateReversal } from "./institutionalReversal.js";
+import { observeShort, completeShadowPair } from "./reversalShadowObserver.js";
 import {persistSnapshot,persistenceStatus,persistReplayEvent,rotatePaperRun,type ReplayKind} from "./durableStore.js";
 import { costAwareProfitLock } from "./entryExitSafeguards.js";
 import { syncInstitutionalSymbols, refreshInstitutionalEvidence, institutionalSnapshot, institutionalHealth } from "./institutionalMarketFeed.js";
@@ -563,6 +564,7 @@ function closeFull(t:any,reason:string){
   t.totalFees=(t.totalFees||0)+fees;
   virtualBalance+=pnl;t.finalPnl=t.realizedPnl;t.pnl=t.finalPnl;
   t.exitTime=new Date().toISOString();t.exitReason=reason;t.pos=0;
+  completeShadowPair(t);
   activeTrades.splice(activeTrades.indexOf(t),1);
   if(institutionalMonitoringEnabled)syncMarketSubscriptions();
   closedTrades.unshift(t);if(closedTrades.length>MAX_DASHBOARD_TRADES)closedTrades.length=MAX_DASHBOARD_TRADES;
@@ -660,6 +662,10 @@ export async function runProtectionCycle(){
           if(t.reversalBars?.length>=5 &&
              (liveWebsocketEnabled?now-(t.lastMarketDecisionAt||0)>=10_000:newMinute)){
             t.lastMarketDecisionAt=now;
+            if(t.strategyRevision===FLOW_REVISION){
+              const trialExit=await observeShort(t,t.reversalBars,q,t.entryFeeRate??feeRate,t.entrySlippageRate??slippageRate).catch(()=>undefined);
+              if(trialExit&&!t.exitTime){closeFull(t,trialExit);return;}
+            }
             const context=institutionalSnapshot(t.symbol,now);
             const decisionContext=liveWebsocketEnabled?context:{...context,agg:null};
             const warning=evaluateReversal(t.direction,t.reversalBars,decisionContext,{

@@ -1,0 +1,16 @@
+import assert from "node:assert/strict";
+import {readShortReversal,shortShadowNet,type ReversalBar} from "./reversalShadow.js";
+const bars=(rows:number[][],buy=65):ReversalBar[]=>rows.map(([low,high,close],i)=>({openTime:i*60_000,closeTime:(i+1)*60_000-1,open:close,low,high,close,quoteVolume:100,takerBuyQuote:buy}));
+const p=bars([[109,113,112],[108,112,111],[106,111,109],[103,109,105],[100,105,102],[102,106,105],[104,108,106],[103,107,105],[102,105,104],[104,107,106],[105,107,106],[107,110,109],[108.2,111,110],[108,110,109]]);
+const now=840_000;
+assert.equal(readShortReversal(p,p,now).stage,"CONFIRMED");
+assert.equal(readShortReversal(p,[],now).stage,"UNKNOWN");
+assert.equal(readShortReversal(p,p,now+120_000).stage,"UNKNOWN");
+assert.equal(readShortReversal(p,p.map(x=>({...x,takerBuyQuote:30})),now).stage,"WATCH");
+const failed=p.map((x,i)=>i===13?{...x,low:106,close:107}:x);
+assert.notEqual(readShortReversal(failed,p,now).stage,"CONFIRMED");
+const spike=p.map((x,i)=>i===10?{...x,high:111,close:109}:x);
+assert.notEqual(readShortReversal(spike,[],now).stage,"CONFIRMED");
+const x=shortShadowNet(100,2,90,0.001,0.001);
+assert.ok(x.net<20&&x.net>19);
+console.log("reversal shadow tests passed");
