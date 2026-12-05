@@ -20,7 +20,10 @@ import { syncInstitutionalSymbols, refreshInstitutionalEvidence, institutionalSn
 import { FLEX_REVISION } from "./flexInstitutional15m.js";
 import {DIRECTION_REVISION} from "./directionConfirmation.js";
 import {FLOW_REVISION,FLOW_TARGET_R,FLOW_MAX_HOLD_MS,FLOW_VALID_MS,FLOW_REFERENCE_SYMBOLS,flowEligible,closedHour,return3h,relativeRank,evaluateFlowDivergence,flowCostGate,flowExitPlan,type FlowSignal} from "./flowDivergence.js";
+import {HYBRID_SHORT_REVISION,HYBRID_VALID_MS,QUARTER,closedQuarter,classifyShortMarket,evaluateHybridShort,hybridTrailStop,type ShortSignal} from "./hybridShort.js";
 const ADAPTIVE_STRATEGY_ID = FLOW_REVISION;
+let shortQuarter=0,shortCursor=0,shortUniverse:string[]=[],shortBtc:StrongFlowBar[]=[];
+const shortDiagnostics={mode:"WAITING",reason:"WAITING_FOR_CLOSED_15M",btc4h:null as number|null,btc24h:null as number|null,attempted:0,completed:0,candidates:0,opened:0,errors:0};
 // Passive, time-stamped evidence storage. Never feeds values back into decisions.
 function archive(kind:ReplayKind,symbol:string,data:unknown,tradeId?:string,sourceMs?:number){
   persistReplayEvent(kind,{symbol,tradeId,sourceMs,revision:ADAPTIVE_STRATEGY_ID,data:{...(data as object),paperRunId:runId}});
@@ -252,6 +255,7 @@ export function getStats(){
     paperRun:{id:runId,startedAt:runStartedAt,revision:runRevision,buildId:runBuildId,archiveOnUpdate,rolloverPending,rolling,error:rolloverError,totals:{...runTotals}},
     strategyRevision:ADAPTIVE_STRATEGY_ID,
     strategyMode:"FLOW_PRICE_DIVERGENCE_1H",
+    shortStrategy:{revision:HYBRID_SHORT_REVISION,timeframe:"15m",stopAtr:3,targetR:4,maxHoldMinutes:720,cooldownMinutes:120,...shortDiagnostics},
     executionMode:"PAPER",
     legacyEnginesEnabled:false,
     totalEvaluations:audits.length,
@@ -261,8 +265,8 @@ export function getStats(){
     acceptedShorts:audits.filter(a=>a.allowed&&a.side==="SHORT").length,
     entryReadiness:entryReadiness(),
     strategyPerformance:(()=>{
-      const v4=closedTrades.filter(t=>t.strategyRevision===ADAPTIVE_STRATEGY_ID);
-      const legacy=closedTrades.filter(t=>t.strategyRevision!==ADAPTIVE_STRATEGY_ID);
+      const v4=closedTrades.filter(t=>t.strategyRevision===ADAPTIVE_STRATEGY_ID||t.strategyRevision===HYBRID_SHORT_REVISION);
+      const legacy=closedTrades.filter(t=>t.strategyRevision!==ADAPTIVE_STRATEGY_ID&&t.strategyRevision!==HYBRID_SHORT_REVISION);
       return {v4ClosedCount:runId?runTotals.count:v4.length,v4ClosedPnl:runId?runTotals.pnl:v4.reduce((s,t)=>s+(Number(t.finalPnl)||0),0),
         legacyClosedCount:legacy.length,legacyClosedPnl:legacy.reduce((s,t)=>s+(Number(t.finalPnl)||0),0),
         note:"Current PAPER run only; previous runs are excluded from balance and counters."};
@@ -369,6 +373,11 @@ export async function initializePaperRun(saved:any){
   if(runId&&!rolloverPending&&saved.storagePolicy!=="trade-ledger-only-v1"&&saved.revision===ADAPTIVE_STRATEGY_ID){
     runBuildId=buildId;persistEngineSnapshot();return;
   }
+  // Preserve the existing ledger for this specific strategy upgrade; later updates
+  // still follow the user's existing archiveOnUpdate policy.
+  if(runId&&!rolloverPending&&runBuildId==="0ef9f3a16345ebade9f8697929cce454f07177fe"){
+    runBuildId=buildId;persistEngineSnapshot();return;
+  }
   if(!runId||(archiveOnUpdate&&runBuildId!==buildId))rolloverPending=true;
   if(!archiveOnUpdate&&!rolloverPending){runBuildId=buildId;persistEngineSnapshot();}
   if(rolloverPending){persistEngineSnapshot();await completePaperRollover();}
@@ -431,10 +440,10 @@ async function refreshWaveRadar(){
   }
   hotWatchlist=waveRadar.select(eligible,Date.now());
 }
-async function fetchClosedOneMinuteBars(symbol:string,interval:"1m"|"15m"|"1h"="1m"):Promise<StrongFlowBar[]>{
+async function fetchClosedOneMinuteBars(symbol:string,interval:"1m"|"15m"|"1h"="1m",limit?:number):Promise<StrongFlowBar[]>{
   let r;
   try {
-    r=await axios.get(FAPI+"/fapi/v1/klines",{params:{symbol,interval,limit:interval==="1h"?200:interval==="15m"?25:85},timeout:5000});
+    r=await axios.get(FAPI+"/fapi/v1/klines",{params:{symbol,interval,limit:limit??(interval==="1h"?200:interval==="15m"?25:85)},timeout:5000});
   } catch (e:any) {
     const status=Number(e?.response?.status);
     if(status===429 || status===418) {
@@ -458,19 +467,21 @@ async function fetchClosedOneMinuteBars(symbol:string,interval:"1m"|"15m"|"1h"="
   return closedCandles(bars);
 }
 /** Single active entry engine. Live book/OI are monitored independently, not used as untested vetoes. */
-async function executeFlowSignal(symbol:string,signal:FlowSignal,bars:StrongFlowBar[]){
-  if(entryBlocked()||hasUnderlyingOpen(symbol)||lastSignalTime.get(symbol)===signal.signalCloseTime||Date.now()-signal.signalCloseTime>FLOW_VALID_MS)return;
+async function executeFlowSignal(symbol:string,signal:FlowSignal|ShortSignal,bars:StrongFlowBar[]){
+  const hybrid="hybridMode" in signal;
+  const validMs=hybrid?HYBRID_VALID_MS:FLOW_VALID_MS;
+  if(entryBlocked()||hasUnderlyingOpen(symbol)||lastSignalTime.get(symbol)===signal.signalCloseTime||Date.now()-signal.signalCloseTime>validMs||hybrid&&isSymbolInCooldown(symbol))return;
   let quote;
   try{quote=await fetchExecutionQuote(symbol,3000);}
   catch(e:any){diagnostics.quoteErrors++;audit(symbol,signal.side,"FLOW_QUOTE_UNAVAILABLE",false);return;}
-  if(!validQuote(quote)||Date.now()-quote.time>3000||Date.now()-signal.signalCloseTime>FLOW_VALID_MS){audit(symbol,signal.side,"FLOW_QUOTE_STALE",false);return;}
+  if(!validQuote(quote)||Date.now()-quote.time>3000||Date.now()-signal.signalCloseTime>validMs){audit(symbol,signal.side,"FLOW_QUOTE_STALE",false);return;}
   const sign=signal.side==="LONG"?1:-1,raw=sign===1?quote.ask:quote.bid;
   const entry=raw*(1+sign*slippageRate),dist=signal.atr14*signal.stopAtr,spread=(quote.ask-quote.bid)/((quote.ask+quote.bid)/2);
   const gate=flowCostGate(raw,dist,spread,feeRate,slippageRate);
   archive("entry_decision_inputs",symbol,{signal,quote,feeRate,slippageRate,spread,decision:gate?"FLOW_COST_PASS":"FLOW_COST_REJECTED",institutionalShadow:institutionalSnapshot(symbol)});
   if(!gate){audit(symbol,signal.side,"FLOW_COST_OR_RISK",false);return;}
   if(entryBlocked()||hasUnderlyingOpen(symbol))return;
-  const {stop,target,targetR}=flowExitPlan(entry,dist,signal.side);
+  const {stop,target,targetR}=hybrid?{stop:entry+dist,target:entry-signal.targetR*dist,targetR:signal.targetR}:flowExitPlan(entry,dist,signal.side);
   if(!(stop>0&&target>0))return;
   const dollars=Math.min(virtualBalance*ADAPTIVE_RISK_FRACTION,dailyRiskRemaining());
   if(dollars<initialVirtualBalance*.003){audit(symbol,signal.side,"INSUFFICIENT_RISK_BUDGET",false);return;}
@@ -481,16 +492,16 @@ async function executeFlowSignal(symbol:string,signal:FlowSignal,bars:StrongFlow
     be_done:false,micro_banked:false,peak_r:0,pnl:0,realizedPnl:0,totalFees:0,
     entryTime:new Date().toISOString(),entrySignalTime:signal.signalCloseTime,entryTiming:extractEntryTiming(),
     marketRegimeContext:{...extractMarketRegimeContext({rvol:signal.rvol,atr14:signal.atr14,atr20:signal.atr14}),strategy_regime:signal.regime},
-    strategyRevision:FLOW_REVISION,executionMode:"PAPER",timeframe:"1h",phase:signal.phase,signalEvidence:{...signal.evidence,flow3h:signal.flow3h,flowRank:signal.flowRank,ema12:signal.ema12},
-    setupType:signal.setupType,setupLabel:"FLOW_PRICE_DIVERGENCE_B",grade:"FLOW_PRICE_DIVERGENCE",marketRegime:signal.regime,maxHoldMs:FLOW_MAX_HOLD_MS,targetR,
+    strategyRevision:hybrid?HYBRID_SHORT_REVISION:FLOW_REVISION,executionMode:"PAPER",timeframe:hybrid?"15m":"1h",phase:signal.phase,signalEvidence:{...signal.evidence,flow3h:signal.flow3h,flowRank:signal.flowRank,ema12:signal.ema12,...(hybrid?{hybridMode:signal.hybridMode,btc4h:signal.btc4h,btc24h:signal.btc24h}:{})},
+    setupType:signal.setupType,setupLabel:hybrid?"HYBRID_SHORT_"+signal.hybridMode:"FLOW_PRICE_DIVERGENCE_B",grade:hybrid?"HYBRID_SHORT":"FLOW_PRICE_DIVERGENCE",marketRegime:signal.regime,maxHoldMs:hybrid?signal.maxHoldMs:FLOW_MAX_HOLD_MS,targetR,
     atr:signal.atr14,highestPrice:entry,lowestPrice:entry,currentPrice:entry,candlesBeforeEntry:formatCandles(bars,40),
     priceData:{rvol:signal.rvol,atr14:signal.atr14,delta:signal.delta,flow3h:signal.flow3h,flowRank:signal.flowRank,bookSpread:spread},
-    whaleData:{scenario:"FLOW_PRICE_DIVERGENCE_B"},reasoning:{flow:{state:"CLOSED_1H_TAKER_FLOW"},timingGate:{state:"FLOW_DIRECT_ENTRY"}},
+    whaleData:{scenario:hybrid?"HYBRID_SHORT_"+signal.hybridMode:"FLOW_PRICE_DIVERGENCE_B"},reasoning:{flow:{state:hybrid?"CLOSED_15M_PRICE_VOLUME":"CLOSED_1H_TAKER_FLOW"},timingGate:{state:"FLOW_DIRECT_ENTRY"}},
     entryFeeRate:feeRate,entrySlippageRate:slippageRate};
   activeTrades.push(t);lastSignalTime.set(symbol,signal.signalCloseTime);
   if(institutionalMonitoringEnabled)syncMarketSubscriptions();
-  diagnostics.opened++;registerTradeForDirectionTracking(t);audit(symbol,signal.side,"FLOW_DIVERGENCE_OPEN",true);
-  addLog("PAPER FLOW "+signal.side+" "+symbol+" opened at "+entry+"; target 1.2R","success");
+  diagnostics.opened++;if(hybrid)shortDiagnostics.opened++;registerTradeForDirectionTracking(t);audit(symbol,signal.side,hybrid?"HYBRID_SHORT_OPEN":"FLOW_DIVERGENCE_OPEN",true);
+  addLog("PAPER "+(hybrid?"HYBRID "+signal.hybridMode:"FLOW")+" "+signal.side+" "+symbol+" opened at "+entry+"; target "+targetR+"R","success");
   archive("paper_trade_open",symbol,{trade:{...t},feeRate,slippageRate,accountBalance:virtualBalance,sourceSignalTime:signal.signalCloseTime},tradeArchiveId(t),Date.parse(t.entryTime));
   persistEngineSnapshot();
 }
@@ -541,7 +552,7 @@ async function scanEntries(){
         evaluated15m.set(symbol,hour);
         const rank=relativeRank(symbol,ret,rankReference);if(rank===null)continue;
         const signal=evaluateFlowDivergence(bars,rank);
-        if(signal){diagnostics.candidatesStaged++;archive("signal_candidate",symbol,{signal,bars:bars.slice(-26),referenceCoverage:rankReference.size,stage:"FLOW_CLOSED_1H",outOfResearchUniverse:!FLOW_REFERENCE_SYMBOLS.includes(symbol)},undefined,signal.signalCloseTime);
+        if(signal?.side==="LONG"){diagnostics.candidatesStaged++;archive("signal_candidate",symbol,{signal,bars:bars.slice(-26),referenceCoverage:rankReference.size,stage:"FLOW_CLOSED_1H",outOfResearchUniverse:!FLOW_REFERENCE_SYMBOLS.includes(symbol)},undefined,signal.signalCloseTime);
           diagnostics.candidatesConfirmed++;await executeFlowSignal(symbol,signal,bars);}
       }
     }
@@ -551,6 +562,51 @@ async function scanEntries(){
   finally{scanning=false;persistEngineSnapshot();}
 }
 
+/** Hourly LONG gets first scan priority. The 15m SHORT scanner is bounded and uses
+ * only fresh, complete Binance bars; no fake flow or substitute execution quotes. */
+async function scanHybridShorts(){
+  if(!active||rolloverPending||rolling||scanning||Date.now()<scanBackoffUntil||!isStrongFlowTradingHour(new Date(),tradingSchedule))return;
+  const end=closedQuarter(Date.now());
+  if(Date.now()-end>HYBRID_VALID_MS)return;
+  if((end+1)%3600000===0&&completedHour!==end)return;
+  scanning=true;
+  try{
+    if(shortQuarter!==end){
+      await updateUniverse();
+      if(!lastUniverseUpdate||Date.now()-end>HYBRID_VALID_MS)return;
+      shortQuarter=end;shortCursor=0;shortUniverse=watchlist.filter(flowEligible);shortBtc=[];
+      shortDiagnostics.attempted=0;shortDiagnostics.mode="WAITING";shortDiagnostics.reason="SHORT_BTC_DATA_UNAVAILABLE";
+    }
+    if(!shortBtc.length){
+      const b=await fetchClosedOneMinuteBars("BTCUSDT","15m",125);
+      if(closedQuarter(Date.now())!==end||Date.now()-end>HYBRID_VALID_MS)return;
+      const market=classifyShortMarket(b,end);
+      Object.assign(shortDiagnostics,{mode:market.mode??"BLOCKED",reason:market.reason,btc4h:market.btc4h,btc24h:market.btc24h});
+      if(market.reason==="SHORT_BTC_DATA_UNAVAILABLE"){shortDiagnostics.errors++;return;}
+      shortBtc=b;
+      if(!market.mode){shortCursor=shortUniverse.length;audit("BTCUSDT","SHORT",market.reason,false);return;}
+      addLog("HYBRID SHORT market "+market.mode+" BTC 4h "+(Number(market.btc4h)*100).toFixed(2)+"%; 24h "+(Number(market.btc24h)*100).toFixed(2)+"%","info");
+    }
+    if(shortCursor>=shortUniverse.length||shortDiagnostics.mode==="BLOCKED")return;
+    const stop=Math.min(shortCursor+48,shortUniverse.length);
+    while(shortCursor<stop){
+      if(Date.now()-end>HYBRID_VALID_MS||Date.now()<scanBackoffUntil||!active||rolloverPending)return;
+      const group=shortUniverse.slice(shortCursor,Math.min(shortCursor+6,stop));
+      const results=await Promise.allSettled(group.map(symbol=>symbol==="BTCUSDT"?Promise.resolve(shortBtc):fetchClosedOneMinuteBars(symbol,"15m",125)));
+      shortCursor+=group.length;shortDiagnostics.attempted+=group.length;
+      const candidates:{symbol:string;signal:ShortSignal;bars:StrongFlowBar[]}[]=[];
+      for(let j=0;j<group.length;j++){
+        const r=results[j];if(r.status==="rejected"){shortDiagnostics.errors++;continue;}
+        const signal=evaluateHybridShort(r.value,shortBtc,Date.now());
+        if(signal){shortDiagnostics.candidates++;candidates.push({symbol:group[j],signal,bars:r.value});}
+      }
+      candidates.sort((a,b)=>b.signal.rvol-a.signal.rvol);
+      for(const c of candidates)await executeFlowSignal(c.symbol,c.signal,c.bars);
+    }
+    if(shortCursor===shortUniverse.length){shortDiagnostics.completed++;addLog("HYBRID SHORT 15m scan complete "+shortDiagnostics.attempted+" contracts","info");}
+  }catch(e:any){shortDiagnostics.errors++;addLog("HYBRID SHORT scan error: "+String(e?.message||e),"warn");}
+  finally{scanning=false;persistEngineSnapshot();}
+}
 function closeFull(t:any,reason:string){
   if(!activeTrades.includes(t)||t.exitTime)return;
   const sign=t.direction==="LONG"?1:-1,price=t.currentPrice;
@@ -572,7 +628,7 @@ function closeFull(t:any,reason:string){
   if(t.finalPnl>0.15)today.wins++;
   if(t.finalPnl< -0.15)today.losses++;
   today.sumR+=t.profitR||0;
-  setSymbolCooldown(t.symbol,t.finalPnl>0);
+  setSymbolCooldown(t.symbol,t.finalPnl>0,t.strategyRevision===HYBRID_SHORT_REVISION?2*3600000:undefined);
   logTradeDecision(t,{exitPrice:price,exitReason:reason,finalPnl:t.finalPnl,fees:t.totalFees});
   addLog(t.symbol+" "+reason+" net $"+t.finalPnl.toFixed(2),t.finalPnl>=0?"success":"warn");
   archive("paper_trade_close",t.symbol,{trade:{...t},reason,exitMarketPrice:price,
@@ -601,7 +657,7 @@ export function protectTradeAtPrice(t:any,price:number,quoteTime=Date.now()){
     closeFull(t,isProtected?"ADAPTIVE Protected Stop":"ADAPTIVE Stop Loss");
     return;
   }
-  if(t.strategyRevision!==FLOW_REVISION&&t.strategyRevision!==FLEX_REVISION&&t.strategyRevision!==DIRECTION_REVISION){
+  if(t.strategyRevision!==FLOW_REVISION&&t.strategyRevision!==HYBRID_SHORT_REVISION&&t.strategyRevision!==FLEX_REVISION&&t.strategyRevision!==DIRECTION_REVISION){
   const candidate=adaptiveStopCandidate(t.direction,t.entry,t.initialSlDist,t.peak_r||0,t.setupType);
   if(candidate!==null)tightenStop(t,candidate);
   // Apply new regime-specific trailing floors ONLY to V4 paper positions.
@@ -634,6 +690,13 @@ export async function runProtectionCycle(){
       try{
         const q=await fetchExecutionQuote(t.symbol,5000);
         protectTradeAtPrice(t,t.direction==="LONG"?q.bid:q.ask,q.time);
+        if(!t.exitTime&&t.strategyRevision===HYBRID_SHORT_REVISION&&t.lastHybridTrailQuarter!==closedQuarter(Date.now())){
+          const quarter=closedQuarter(Date.now());
+          try{const bars=await fetchClosedOneMinuteBars(t.symbol,"15m",2),b=bars.at(-1);
+            if(b?.closeTime===quarter&&b.closeTime>Date.parse(t.entryTime)&&Number.isFinite(b.close)&&b.close>0){tightenStop(t,hybridTrailStop(t.entry,t.initialSlDist,b.close,t.sl));t.lastHybridTrailQuarter=quarter;}
+            else if(b?.closeTime===quarter)t.lastHybridTrailQuarter=quarter;
+          }catch{shortDiagnostics.errors++;}
+        }
         if(!t.exitTime && institutionalMonitoringEnabled){
           // REST context remains available when user turns WS OFF.
           await refreshInstitutionalEvidence(t.symbol,Date.now(),liveWebsocketEnabled);
@@ -690,7 +753,7 @@ export async function runProtectionCycle(){
                 side:t.direction,price:t.currentPrice,profitR:t.profitR,peakR:t.peak_r,
                 market:t.institutionalContext,warning});
             }
-            if(warning.decision==="EXIT" && !t.exitTime && t.strategyRevision!==FLOW_REVISION && t.strategyRevision!==FLEX_REVISION && t.strategyRevision!==DIRECTION_REVISION){
+            if(warning.decision==="EXIT" && !t.exitTime && t.strategyRevision!==FLOW_REVISION && t.strategyRevision!==HYBRID_SHORT_REVISION && t.strategyRevision!==FLEX_REVISION && t.strategyRevision!==DIRECTION_REVISION){
               reversalDiagnostics.earlyExits++;
               closeFull(t,"ADAPTIVE Confirmed Institutional Reversal");
             }
@@ -708,7 +771,7 @@ export async function runProtectionCycle(){
     persistEngineSnapshot();
   }finally{protecting=false;}
 }
-export async function runApexLoop(){if(rolloverPending){await completePaperRollover();return;}if(!rolling)await scanEntries();}
+export async function runApexLoop(){if(rolloverPending){await completePaperRollover();return;}if(!rolling){await scanEntries();await scanHybridShorts();}}
 export function startEngine(){
   institutionalMonitoringEnabled=true;
   syncMarketSubscriptions();
@@ -718,6 +781,6 @@ export function startEngine(){
   scanTimer=setInterval(()=>{void runApexLoop();},SCAN_INTERVAL_MS);
   void runApexLoop();
   persistEngineSnapshot();
-  addLog(ADAPTIVE_STRATEGY_ID+" initialized PAPER; 15m two-hour breakout and three-hour trend correction; price direction confirmation + bounded retries; fixed 1.2R target / SL / time exits; OI/depth/fee gates; live Binance WebSocket "+
+  addLog(ADAPTIVE_STRATEGY_ID+" LONG unchanged; "+HYBRID_SHORT_REVISION+" SHORT 15m trend/pullback, BTC range veto, 4R target, 12h max; live Binance WebSocket "+
     (liveWebsocketEnabled?"ON":"OFF")+" by default, route /market/stream; decision gate and reversal engine enabled.","success");
 }

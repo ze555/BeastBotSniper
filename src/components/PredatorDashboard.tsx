@@ -216,7 +216,7 @@ export const PredatorDashboard: React.FC = () => {
                          </span>
                          <span className="bg-slate-800 text-slate-300 text-[10px] px-2 py-0.5 rounded shadow-sm">{t.grade}</span>
                          {isClosed && <span className="bg-slate-800 text-blue-300 text-[10px] px-2 py-0.5 rounded">
-                           {t.strategyRevision === 'BEAST_FLOW_DIVERGENCE_B_1H_V1_PAPER' ? 'FLOW 1h' : 'محرك سابق'}
+                           {t.strategyRevision === 'BEAST_HYBRID_SHORT_15M_V1_PAPER' ? 'HYBRID SHORT 15m' : t.strategyRevision === 'BEAST_FLOW_DIVERGENCE_B_1H_V1_PAPER' ? 'FLOW 1h' : 'محرك سابق'}
                          </span>}
                          {t.setupLabel && (
                             <span className="bg-blue-950/80 text-blue-300 border border-blue-500/40 text-[10px] px-2 py-0.5 rounded font-bold">
@@ -359,7 +359,7 @@ export const PredatorDashboard: React.FC = () => {
              <strong className={stats.entryReadiness.canOpenTrade ? 'text-emerald-400 text-sm' : 'text-amber-400 text-sm'}>
                {stats.entryReadiness.canOpenTrade ? 'بوابة الدخول متاحة — بعد استيفاء شروط السوق' : 'بوابة الدخول محظورة'}
              </strong>
-             <span className="text-xs text-slate-400 font-mono" dir="ltr">FLOW DIVERGENCE B PAPER · 1h · 1.2R TP · 4% daily limit</span>
+             <span className="text-xs text-slate-400 font-mono" dir="ltr">PAPER · LONG FLOW 1h · SHORT HYBRID 15m · 4% daily limit</span>
            </div>
            {!stats.entryReadiness.canOpenTrade && (
              <p className="text-sm text-amber-200">
@@ -412,10 +412,15 @@ export const PredatorDashboard: React.FC = () => {
                    <SettingsIcon className="w-5 h-5 text-blue-400"/> إعدادات المحرك الجديد فقط
                 </h2>
                 <p className="text-sm text-slate-300 leading-relaxed">
-                   محرك FLOW DIVERGENCE B: شمعة ساعة مغلقة، تدفق 3 ساعات، قوة نسبية، وقف 2.5 ATR وهدف 1.2R أو خروج بعد 4 ساعات.
+                   LONG الأصلي: شمعة ساعة مغلقة، تدفق 3 ساعات، قوة نسبية، وقف 2.5 ATR وهدف 1.2R أو خروج بعد 4 ساعات. SHORT الجديد: شمعة 15 دقيقة، Trend أو Pullback حسب هبوط BTC، وقف 3 ATR وهدف 4R أو خروج بعد 12 ساعة، مع حماية الأرباح ومنع التذبذب.
                    يتم رفض الدخول في حال ضعف السيولة أو ارتفاع التكلفة أو تغير الاتجاه. المخاطرة المستهدفة 0.35% لكل صفقة PAPER.
                    التداول الافتراضي طوال اليوم، ولا توجد ضمانة للربحية قبل اختبارات مستقلة.
                 </p>
+                {stats?.shortStrategy && <div className="border border-slate-700 rounded-lg p-3 text-xs text-slate-300 space-y-1">
+                    <p className="font-bold text-rose-300">HYBRID SHORT — {stats.shortStrategy.mode}</p>
+                    <p dir="ltr">{stats.shortStrategy.reason} · BTC 4h: {stats.shortStrategy.btc4h == null ? 'N/A' : (stats.shortStrategy.btc4h*100).toFixed(2)+'%'} · BTC 24h: {stats.shortStrategy.btc24h == null ? 'N/A' : (stats.shortStrategy.btc24h*100).toFixed(2)+'%'}</p>
+                    <p>فحص: {stats.shortStrategy.attempted} | فرص: {stats.shortStrategy.candidates} | دخول: {stats.shortStrategy.opened} | أخطاء: {stats.shortStrategy.errors}</p>
+                </div>}
                 <p className="text-xs text-amber-400">التداول ورقي (Paper) فقط. الوقت يتحكم في فتح الصفقات الجديدة، وتستمر حماية وإغلاق الصفقات المفتوحة خارج النافذة.</p>
                 <div className="border border-slate-700 rounded-lg p-4 space-y-2">
                    <label className="flex items-center gap-3 text-sm text-white font-semibold">
