@@ -265,8 +265,8 @@ export function getStats(){
     acceptedShorts:audits.filter(a=>a.allowed&&a.side==="SHORT").length,
     entryReadiness:entryReadiness(),
     strategyPerformance:(()=>{
-      const v4=closedTrades.filter(t=>t.strategyRevision===ADAPTIVE_STRATEGY_ID);
-      const legacy=closedTrades.filter(t=>t.strategyRevision!==ADAPTIVE_STRATEGY_ID);
+      const v4=closedTrades.filter(t=>t.strategyRevision===ADAPTIVE_STRATEGY_ID||t.strategyRevision===HYBRID_SHORT_REVISION);
+      const legacy=closedTrades.filter(t=>t.strategyRevision!==ADAPTIVE_STRATEGY_ID&&t.strategyRevision!==HYBRID_SHORT_REVISION);
       return {v4ClosedCount:runId?runTotals.count:v4.length,v4ClosedPnl:runId?runTotals.pnl:v4.reduce((s,t)=>s+(Number(t.finalPnl)||0),0),
         legacyClosedCount:legacy.length,legacyClosedPnl:legacy.reduce((s,t)=>s+(Number(t.finalPnl)||0),0),
         note:"Current PAPER run only; previous runs are excluded from balance and counters."};
@@ -572,11 +572,14 @@ async function scanHybridShorts(){
   scanning=true;
   try{
     if(shortQuarter!==end){
+      await updateUniverse();
+      if(!lastUniverseUpdate||Date.now()-end>HYBRID_VALID_MS)return;
       shortQuarter=end;shortCursor=0;shortUniverse=watchlist.filter(flowEligible);shortBtc=[];
       shortDiagnostics.attempted=0;shortDiagnostics.mode="WAITING";shortDiagnostics.reason="SHORT_BTC_DATA_UNAVAILABLE";
     }
     if(!shortBtc.length){
       const b=await fetchClosedOneMinuteBars("BTCUSDT","15m",125);
+      if(closedQuarter(Date.now())!==end||Date.now()-end>HYBRID_VALID_MS)return;
       const market=classifyShortMarket(b,end);
       Object.assign(shortDiagnostics,{mode:market.mode??"BLOCKED",reason:market.reason,btc4h:market.btc4h,btc24h:market.btc24h});
       if(market.reason==="SHORT_BTC_DATA_UNAVAILABLE"){shortDiagnostics.errors++;return;}
