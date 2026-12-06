@@ -269,3 +269,6 @@ export async function replayRecordedTradeExits(afterId=0,limit=5){
   }
   return {rows,nextCursor:closed.nextCursor,hasMore:closed.hasMore};
 }
+
+/** Retire the inactive legacy account only after its full state is safely archived. Existing archive rows are untouched. */
+export async function retireLegacyState(){if(!database)throw Error("Legacy archive not available");await writeQueue;await sqlRun("BEGIN IMMEDIATE");try{const row=await sqlGet<{payload:string}>("SELECT payload FROM state WHERE key=?",[stateKey]);if(row){const s=JSON.parse(row.payload);if(!Array.isArray(s.activeTrades)||s.activeTrades.length)throw Error("Legacy open positions require reconciliation");const id="retired-"+String(s.runId||"legacy-before-paper-runs");const existing=await sqlGet<{payload:string}>("SELECT payload FROM paper_runs WHERE id=?",[id]);if(existing&&existing.payload!==row.payload)throw Error("Archive ID collision");if(!existing)await sqlRun("INSERT INTO paper_runs(id,archived_at,payload) VALUES(?,?,?)",[id,new Date().toISOString(),row.payload]);await sqlRun("DELETE FROM state WHERE key=?",[stateKey]);console.log("[ARCHIVE] Legacy active state retired; archive retained");}await sqlRun("COMMIT");}catch(e){await sqlRun("ROLLBACK").catch(()=>{});throw e;}}
