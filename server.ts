@@ -1,4 +1,5 @@
 import express from "express";
+import {startSaw,sawStatus,sawConfig,authorizeSaw} from "./src/lib/sawRuntime.mjs";
 import cors from "cors";
 import path from "path";
 import axios from "axios";
@@ -27,14 +28,19 @@ async function startServer() {
   if(durable){
     const saved=await restoreSnapshot();
     if(saved)restoreEngineState(saved);
-    await initializePaperRun(saved);
+    if(process.env.BEAST_SAW_PAPER!=="1")await initializePaperRun(saved);
     const restoredLogs=restoreResearchCaches();
     console.log("[PERSISTENCE] Research caches restored "+JSON.stringify(restoredLogs));
   }else{
     console.warn("[PERSISTENCE] BEAST_PERSIST_DIR not set: restart will discard PAPER state. Attach a Railway Volume.");
   }
   // Pure storage lifecycle: no change to signal, entry, exit, fees, or risk rules.
-  startEngine();
+  if(process.env.BEAST_SAW_PAPER==="1"){
+    if(!durable||getTrades().length)throw Error("SAW activation requires a durable volume and no legacy open positions");
+    startSaw();
+  }else startEngine();
+  app.get("/api/saw/status",(_req,res)=>res.json(sawStatus()));
+  app.post("/api/saw/config",(req,res)=>{if(!authorizeSaw(req))return res.status(403).json({error:"Admin authorization required"});try{res.json(sawConfig(req.body||{}));}catch(e:any){res.status(400).json({error:String(e?.message||e)});}});
   if(durable){
     pruneResearchFiles();
     // Low-priority bounded maintenance, not awaited by live trading or HTTP startup.
@@ -46,15 +52,17 @@ async function startServer() {
     setTimeout(()=>void prune(),1000).unref();
   }
   process.once("SIGTERM",()=>{
-    persistEngineSnapshot();
+    if(process.env.BEAST_SAW_PAPER!=="1")persistEngineSnapshot();
     void flushPersistence().then(()=>process.exit(0)).catch(err=>{
       console.error("[PERSISTENCE] Shutdown flush failed",err);
       process.exit(1);
     });
   });
 
+  // Prevent writes to the historical engine while SAW owns the runtime.
+  app.use((req,res,next)=>{if(process.env.BEAST_SAW_PAPER==="1"&&req.method==="POST"&&(/^\/api\/(bot|predator)\//).test(req.path))return res.status(409).json({error:"Legacy runtime is read-only in SAW mode"});next();});
   // API Routes
-  app.get("/api/health", (req, res) => res.json({ status: "ok", strategy: getStats().strategyRevision, mode: "PAPER", legacyEnginesEnabled: false, bidirectional: true, engineStatus: isActive() ? "RUNNING" : "PAUSED" }));
+  app.get("/api/health", (req, res) => process.env.BEAST_SAW_PAPER==="1"?res.json({status:"ok",strategy:"BEAST_SAW_PAPER_V1",mode:"PAPER",engine:sawStatus().health}):res.json({ status: "ok", strategy: getStats().strategyRevision, mode: "PAPER", legacyEnginesEnabled: false, bidirectional: true, engineStatus: isActive() ? "RUNNING" : "PAUSED" }));
   
   app.get("/api/bot/status", (req, res) => res.json({ active: isActive() }));
   app.post("/api/bot/toggle", (req, res) => {

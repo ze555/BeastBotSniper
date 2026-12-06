@@ -1,0 +1,46 @@
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import axios from "axios";
+import {fetchExecutionQuote,syncExecutionQuoteSymbols} from "./executionQuotes.js";
+import {features,regime,candidates,newState,enter,protect,mark,quoteValid} from "./sawCore.mjs";
+const base="https://fapi.binance.com";
+let state=newState(),file="",running=false,busy=false,protectBusy=false,backoff=0,universe=[],cursor=0,universeAt=0,btc=null;
+const cache=new Map(), health={status:"STAGED",lastScan:0,lastProtection:0,attempted:0,complete:0,errors:0,reason:"Set BEAST_SAW_PAPER=1 after validation",funding:"Binance historical funding; unresolved settlements block fresh entries"};
+function save(){try{saveUnsafe();}catch(e){state.paused=true;health.status="STORAGE_FAULT";throw e;}}
+function saveUnsafe(){if(!file)throw Error("Durable volume required");const tmp=file+".tmp";const fd=fs.openSync(tmp,"w",0o600);try{fs.writeFileSync(fd,JSON.stringify(state));fs.fsyncSync(fd);}finally{fs.closeSync(fd);}fs.renameSync(tmp,file);const d=fs.openSync(path.dirname(file),"r");try{fs.fsyncSync(d);}finally{fs.closeSync(d);}}
+function fail(e){health.errors++;health.reason=String(e?.message||e).slice(0,180);}
+async function get(endpoint,params={}){if(Date.now()<backoff)throw Error("BINANCE_BACKOFF");try{return (await axios.get(base+endpoint,{params,timeout:6500})).data;}catch(e){if([418,429].includes(e?.response?.status)){const n=Number(e.response.headers?.["retry-after"]);backoff=Date.now()+Math.max(60000,Number.isFinite(n)?n*1000:60000);health.reason="BINANCE_BACKOFF";}throw e;}}
+async function bars(symbol,interval){const data=await get("/fapi/v1/klines",{symbol,interval,limit:45});const now=Date.now();if(!Array.isArray(data))return null;return features(data.map(x=>({open:+x[1],high:+x[2],low:+x[3],close:+x[4],quoteVolume:+x[7],takerBuyQuote:+x[10],closeTime:+x[6]})).filter(x=>x.closeTime<now),now,interval==="15m"?900000:300000);}
+function log(kind,data){state.events.unshift({kind,at:Date.now(),...data});if(state.events.length>300)state.events.length=300;}
+async function evidence(symbol){const [o,b]=await Promise.all([get("/futures/data/openInterestHist",{symbol,period:"5m",limit:3}),get("/fapi/v1/depth",{symbol,limit:20})]);const at=Date.now();if(!Array.isArray(o)||o.length<2||!Array.isArray(b?.bids)||!Array.isArray(b?.asks))return null;const last=o.at(-1),prev=o.at(-2),old=+prev.sumOpenInterest,latest=+last.sumOpenInterest;if(!(old>0&&latest>0&&at-Number(last.timestamp)<900000&&Number(last.timestamp)<=at+1000))return null;const sum=a=>a.reduce((s,x)=>s+Number(x[0])*Number(x[1]),0),bid=sum(b.bids),ask=sum(b.asks);if(!(bid>0&&ask>0))return null;return {oiDelta:(latest-old)/old,book:(bid-ask)/(bid+ask),at,oiAt:Number(last.timestamp)};}
+async function settle(p,now){if(now<=p.fundingThrough)return;const from=p.fundingThrough;const rows=await get("/fapi/v1/fundingRate",{symbol:p.symbol,startTime:from+1,endTime:now,limit:1000});if(!Array.isArray(rows)||rows.length>=1000)throw Error("Funding unavailable or incomplete");let amount=0;for(const r of rows){const t=+r.fundingTime,rate=+r.fundingRate,px=+r.markPrice;if(!(t>from&&t<=now&&Number.isFinite(rate)&&px>0))throw Error("Invalid funding settlement");amount-=p.sign*rate*px*p.qty;}p.funding+=amount;p.fundingThrough=now;}
+async function scan(){if(!running||busy||state.paused||Date.now()<backoff)return;busy=true;try{
+ if(!universe.length||Date.now()-universeAt>300000){const info=await get("/fapi/v1/exchangeInfo");const next=info.symbols.filter(x=>x.status==="TRADING"&&x.contractType==="PERPETUAL"&&x.quoteAsset==="USDT").map(x=>x.symbol).sort();if(!next.length)throw Error("Empty Binance universe");universe=next;cursor%=universe.length;universeAt=Date.now();}
+ btc=await bars("BTCUSDT","15m");if(!btc)throw Error("BTC data invalid");
+ const batch=universe.slice(cursor,cursor+12);const all=await Promise.allSettled(batch.map(async symbol=>{const [f,slow]=await Promise.all([bars(symbol,"5m"),bars(symbol,"15m")]);return {symbol,f,slow};}));
+ health.attempted+=batch.length;const found=[];
+ for(const item of all){if(item.status!=="fulfilled"){fail(item.reason);continue;}const {symbol,f,slow}=item.value;if(!f||!slow)continue;cache.set(symbol,{f,slow});health.complete++;for(const s of candidates(f,slow,btc))found.push({symbol,s});}
+ found.sort((a,b)=>b.s.score-a.s.score);
+ for(const {symbol,s} of found){if(state.paused||Date.now()<backoff)break;const w=state.wallets.find(x=>x.id===s.kind);if(!w||w.positions.length>=w.maxTrades||w.positions.some(p=>p.symbol===symbol)||w.lastSignals[symbol]===s.at||state.wallets.some(x=>x.positions.some(p=>p.fundingError)||x.closed.some(p=>p.fundingError)))continue;
+ try{const ev=await evidence(symbol),q=await fetchExecutionQuote(symbol,3000);if(state.paused)break;const p=enter(w,s,symbol,q,Date.now(),ev);if(p){log("OPEN",{wallet:w.id,symbol,side:p.side,signal:s,evidence:ev});save();}}catch(e){fail(e);}}
+ cursor=(cursor+batch.length)%universe.length;health.lastScan=Date.now();health.reason="SCAN_COMPLETED";
+ }catch(e){fail(e);}finally{busy=false;}}
+async function protection(){if(!running||protectBusy)return;protectBusy=true;try{
+ const groups=new Map();for(const w of state.wallets)for(const p of w.positions){if(!groups.has(p.symbol))groups.set(p.symbol,[]);groups.get(p.symbol).push({w,p});}syncExecutionQuoteSymbols([...groups.keys()].slice(0,40));
+ const jobs=[...groups.entries()];for(let i=0;i<jobs.length;i+=6){await Promise.allSettled(jobs.slice(i,i+6).map(async ([symbol,positions])=>{try{
+ const now=Date.now();
+ let cached=cache.get(symbol);if(!cached||now-cached.f.at>390000){try{const f=await bars(symbol,"5m");if(f){cached={f};cache.set(symbol,cached);}}catch(e){fail(e);}}
+ const f=cached?.f&&now-cached.f.at<=390000?cached.f:null;
+ for(const {w,p} of positions){if(!w.positions.includes(p))continue;
+ try{if(p.fundingError||Date.now()-p.fundingThrough>=60000)await settle(p,Date.now());delete p.fundingError;}catch(e){p.fundingError=String(e?.message||e);fail(e);}
+ const q=await fetchExecutionQuote(symbol,5000);const r=protect(w,p,q,Date.now(),f,btc&&Date.now()-btc.at<990000?btc:null);if(r){try{const before=r.funding;await settle(r,r.closedAt);const adjustment=r.funding-before;r.net+=adjustment;w.balance+=adjustment;delete r.fundingError;}catch(e){r.fundingError=String(e?.message||e);fail(e);}log("CLOSE",{wallet:w.id,symbol,side:p.side,reason:r.reason,net:r.net,fundingIncomplete:!!r.fundingError});save();}}
+ }catch(e){fail(e);}}));}
+ // Closed positions with unresolved funding are reconciled on later cycles.
+ let reconciled=false;for(const w of state.wallets)for(const p of w.closed.filter(x=>x.fundingError).slice(0,5)){try{const before=p.funding;await settle(p,p.closedAt);const adjustment=p.funding-before;p.net+=adjustment;w.balance+=adjustment;delete p.fundingError;reconciled=true;}catch(e){fail(e);}}
+ health.lastProtection=Date.now();if(jobs.length||reconciled||state.wallets.some(w=>w.closed.some(p=>p.fundingError)))save();
+ }finally{protectBusy=false;}}
+export function startSaw(){if(running)return;const dir=process.env.BEAST_PERSIST_DIR;if(!dir)throw Error("SAW requires BEAST_PERSIST_DIR persistent volume");fs.mkdirSync(dir,{recursive:true});file=path.join(dir,"saw-paper-v1.json");if(fs.existsSync(file)){const restored=JSON.parse(fs.readFileSync(file,"utf8"));if(restored.version!==1||restored.wallets?.length!==4||!restored.wallets.every(w=>Number.isFinite(w.balance)&&Array.isArray(w.positions)&&Array.isArray(w.closed)))throw Error("SAW snapshot corrupt");state=restored;}save();running=true;health.status="PAPER_RUNNING";setInterval(()=>void scan(),15000).unref();setInterval(()=>void protection().catch(fail),3000).unref();void scan();}
+export function sawStatus(){return {mode:"PAPER",running,paused:state.paused,health:{...health,universe:universe.length,cursor,btcRegime:regime(btc),backoff},wallets:state.wallets.map(w=>({...w,closed:w.closed.slice(-100).reverse(),closedCount:w.closed.length,equity:w.balance+w.positions.reduce((s,p)=>s+(p.pnl||0),0)})),events:state.events};}
+export function sawConfig(body){if(!running)throw Error("SAW is staged; activation requires deployment configuration");if(body.paused!==undefined&&typeof body.paused!=="boolean")throw Error("Invalid pause flag");const w=state.wallets.find(x=>x.id===body.wallet);const bounds={maxTrades:[1,10],risk:[.001,.01],leverage:[1,5],target:[1.2,5],hold:[900000,28800000],dailyLimit:[.01,.05],maxDrawdown:[.05,.20],maxRisk:[.005,.04]};const next={};for(const [k,[lo,hi]] of Object.entries(bounds))if(body[k]!==undefined){const v=body[k];if(!w||typeof v!=="number"||!Number.isFinite(v)||v<lo||v>hi||(["leverage","maxTrades","hold"].includes(k)&&!Number.isInteger(v)))throw Error("Invalid "+k);next[k]=v;}if(body.paused===false&&health.status==="STORAGE_FAULT")throw Error("Storage fault: restart after repair");if(body.paused!==undefined)state.paused=body.paused;if(w)Object.assign(w,next);save();return sawStatus();}
+export function authorizeSaw(req){const token=process.env.BEAST_SAW_ADMIN_TOKEN;if(!token)return false;const a=Buffer.from(req.headers.authorization||""),b=Buffer.from("Bearer "+token);return a.length===b.length&&crypto.timingSafeEqual(a,b);}

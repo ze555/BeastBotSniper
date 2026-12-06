@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { SawDashboard } from './components/SawDashboard';
 import { Swords, Activity } from 'lucide-react';
 import { PredatorDashboard } from './components/PredatorDashboard';
 
@@ -19,7 +20,7 @@ function NavItem({ icon, label, active, onClick }: { icon: React.ReactNode, labe
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState('predator_reports');
+  const [activeTab, setActiveTab] = useState('saw');
 
   return (
     <div className="flex h-screen bg-slate-950 text-slate-200 font-sans leading-relaxed selection:bg-blue-500/30" dir="rtl">
@@ -32,6 +33,7 @@ export default function App() {
           <h1 className="text-xl font-bold tracking-tight hidden md:block text-slate-100">سنايبر <span className="text-blue-400">APEX</span></h1>
         </div>
         <nav className="flex flex-col gap-2 px-2 md:px-4">
+          <NavItem icon={<Activity className="text-blue-400" />} label="BEAST SAW" active={activeTab === 'saw'} onClick={() => setActiveTab('saw')} />
           <NavItem icon={<Activity className="text-blue-400" />} label="تقارير محرك APEX PREDATOR" active={activeTab === 'predator_reports'} onClick={() => setActiveTab('predator_reports')} />
         </nav>
       </aside>
@@ -40,6 +42,7 @@ export default function App() {
       <main className="flex-1 flex flex-col min-w-0 overflow-hidden relative">
         <div className="absolute inset-0 bg-gradient-to-br from-blue-900/10 via-slate-950 to-slate-950 pointer-events-none" />
         <div className="flex-1 overflow-y-auto p-4 md:p-8 relative custom-scrollbar">
+          {activeTab === 'saw' && <SawDashboard />}
           {activeTab === 'predator_reports' && (
              <PredatorDashboard />
           )}
