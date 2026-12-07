@@ -76,27 +76,7 @@ export async function initializePersistence():Promise<boolean>{
 }
 export async function restoreSnapshot():Promise<any|null>{
   if(!database)return null;
-  let row=await sqlGet<{payload:string}>("SELECT payload FROM state WHERE key=?",[stateKey]);
-  // Rollback recovery only: the SAW cutover retired the previous active ledger.
-  // Preserve the archived original, restore its settings and balance exactly,
-  // and use a distinct run identifier so future rollover cannot collide.
-  if(!row){
-    await sqlRun("BEGIN IMMEDIATE");
-    try{
-      const marker=await sqlGet<{payload:string}>("SELECT payload FROM state WHERE key=?",["pre-saw-rollback-restored"]);
-      const archived=await sqlGet<{payload:string}>("SELECT payload FROM paper_runs WHERE id=?",["2bb91565-d45f-4546-9ad3-2c6dfeb860cd"]);
-      if(!marker&&archived){
-        const p=JSON.parse(archived.payload);
-        if(p.schemaVersion!==1||!Array.isArray(p.activeTrades)||p.activeTrades.length!==0||!Array.isArray(p.closedTrades)||!Number.isFinite(p.balance)||!Number.isFinite(p.virtualBalance)||p.balance<0||p.virtualBalance<0||!Number.isFinite(p.initialVirtualBalance)||p.initialVirtualBalance<=0)throw Error("Pre-SAW archive cannot be safely restored");
-        const restored={...p,runId:"rollback-pre-saw-20261207",runBuildId:process.env.RAILWAY_GIT_COMMIT_SHA||p.runRevision||p.revision,rolloverPending:false};
-        const payload=JSON.stringify(restored),at=new Date().toISOString();
-        await sqlRun("INSERT INTO state(key,payload,updated_at) VALUES(?,?,?)",[stateKey,payload,at]);
-        await sqlRun("INSERT INTO state(key,payload,updated_at) VALUES(?,?,?)",["pre-saw-rollback-restored",JSON.stringify({source:"2bb91565-d45f-4546-9ad3-2c6dfeb860cd",at}),at]);
-        row={payload};console.log("[PERSISTENCE] Restored pre-SAW archived PAPER ledger; balance $"+p.virtualBalance.toFixed(2));
-      }
-      await sqlRun("COMMIT");
-    }catch(e){await sqlRun("ROLLBACK").catch(()=>{});throw e;}
-  }
+  const row=await sqlGet<{payload:string}>("SELECT payload FROM state WHERE key=?",[stateKey]);
   if(!row)return null;
   const v=JSON.parse(row.payload);
   if(v?.schemaVersion!==1 || !Array.isArray(v.closedTrades)||!Array.isArray(v.activeTrades)||
