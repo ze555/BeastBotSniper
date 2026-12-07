@@ -11,48 +11,21 @@
 import fs from "fs";
 import path from "path";
 import os from "os";
-import {persistEvent} from "./durableStore.js";
 
 const SCHEMA_VERSION = "2.4.0";
 const BOT_VERSION = "BeastBot-Apex-v2.4";
 
-// Safe on a full volume: unlink ONLY disposable research files before any writes.
-const DISPOSABLE_RESEARCH_FILES=["rejected_signals.jsonl","trade_journeys.jsonl","institutional_evidence.jsonl"];
-function pruneResearchDirectory(dir:string){
-  let bytes=0;
-  for(const name of DISPOSABLE_RESEARCH_FILES){
-    const file=path.join(dir,name);
-    try{
-      const stat=fs.lstatSync(file);
-      if(!stat.isFile())continue;
-      fs.unlinkSync(file);bytes+=stat.size;
-    }catch(e:any){if(e?.code!=="ENOENT")console.warn("[RESEARCH] Cleanup skipped:",name,e?.message);}
-  }
-  if(bytes)console.log("[RESEARCH] Released "+bytes+" bytes of obsolete research files");
-  return bytes;
-}
 function getWritableResearchDir(): string {
-   const defaultPath = path.resolve(process.env.BEAST_RESEARCH_DIR ||
-      (process.env.BEAST_PERSIST_DIR?path.join(process.env.BEAST_PERSIST_DIR,"research"):
-        path.join(process.cwd(), "data", "research")));
+   const defaultPath = path.resolve(process.cwd(), "data", "research");
    try {
       if (!fs.existsSync(defaultPath)) {
          fs.mkdirSync(defaultPath, { recursive: true });
-      }
-      if(process.env.BEAST_PERSIST_DIR){
-         pruneResearchDirectory(defaultPath);
-         // A full-volume probe itself prevented the maintenance code from running.
-         // SQLite remains the authoritative durable write/read check.
-         fs.accessSync(defaultPath,fs.constants.R_OK|fs.constants.W_OK);
-         return defaultPath;
       }
       const testFile = path.join(defaultPath, `.write_test_${Date.now()}`);
       fs.writeFileSync(testFile, "ok", "utf8");
       fs.unlinkSync(testFile);
       return defaultPath;
-   } catch (e) {
-      // A configured durable mount must NEVER silently fall back to ephemeral storage.
-      if(process.env.BEAST_PERSIST_DIR)throw e;
+   } catch {
       // In read-only container environments (e.g. Cloud Run, Hostless /app mount), fall back to /tmp
       const tmpPath = path.join(os.tmpdir(), "beastbot_research");
       try {
@@ -71,82 +44,12 @@ const RESEARCH_DIR = getWritableResearchDir();
 const TRADING_DECISIONS_FILE = path.join(RESEARCH_DIR, "trading_decisions.jsonl");
 const REJECTED_SIGNALS_FILE = path.join(RESEARCH_DIR, "rejected_signals.jsonl");
 const TRADE_JOURNEYS_FILE = path.join(RESEARCH_DIR, "trade_journeys.jsonl");
-const INSTITUTIONAL_EVIDENCE_FILE = path.join(RESEARCH_DIR, "institutional_evidence.jsonl");
 const PERFORMANCE_SUMMARY_FILE = path.join(RESEARCH_DIR, "performance_summary.json");
 const DAILY_SUMMARY_FILE = path.join(RESEARCH_DIR, "daily_summary.jsonl");
 
-let researchRunId:string|null=null;
-export function setResearchRun(id:string|null){
-  researchRunId=id;
-  memoryDecisions.length=memoryRejected.length=memoryJourneys.length=memoryInstitutional.length=0;
-  pendingRejectedMap.clear();activeTradesDirectionMap.clear();cachedSummary=null;
-}
 const memoryDecisions: any[] = [];
 const memoryRejected: any[] = [];
 const memoryJourneys: any[] = [];
-const memoryInstitutional: any[] = [];
-/** Hydrate bounded dashboard caches from the *durable* on-volume journal.
- * JSONL files themselves are never truncated at restart.
- */
-function readRecentJsonl(file:string,limit:number){
-  if(!fs.existsSync(file))return [];
-  const fd=fs.openSync(file,"r");
-  try{
-    const size=fs.fstatSync(fd).size;
-    const chunks:Buffer[]=[];
-    let position=size,lines=0,bytes=0;
-    while(position>0 && lines<limit+2 && bytes<32*1024*1024){
-      const n=Math.min(65536,position);position-=n;
-      const chunk=Buffer.allocUnsafe(n);
-      fs.readSync(fd,chunk,0,n,position);
-      chunks.unshift(chunk);bytes+=n;
-      lines+=chunk.toString("utf8").split("\n").length-1;
-    }
-    let content=Buffer.concat(chunks).toString("utf8");
-    if(position>0){content=content.substring(content.indexOf("\n")+1);}
-    const rows=content.split("\n").filter(Boolean).slice(-limit);
-    const parsed:any[]=[];
-    for(const line of rows){try{parsed.push(JSON.parse(line));}catch{}}
-    return parsed.reverse();
-  }finally{fs.closeSync(fd);}
-}
-export function restoreResearchCaches(){
-  const fields=[
-    [TRADING_DECISIONS_FILE,memoryDecisions,200],
-    [REJECTED_SIGNALS_FILE,memoryRejected,200],
-    [TRADE_JOURNEYS_FILE,memoryJourneys,300],
-    [INSTITUTIONAL_EVIDENCE_FILE,memoryInstitutional,700]
-  ] as const;
-  const counts:Record<string,number>={};
-  for(const [file,array,limit] of fields){
-    const entries=readRecentJsonl(file,limit).filter(e=>researchRunId===null||e.paperRunId===researchRunId);
-    array.splice(0,array.length,...entries);
-    counts[path.basename(file)]=entries.length;
-  }
-  cachedSummary=null;
-  if(researchRunId!==null)updateSummaries(null);
-  return counts;
-}
-/** Only discard standalone replay/research journals, not the completed trade journal. */
-export function pruneResearchFiles(){
-  if(process.env.BEAST_PERSIST_DIR)pruneResearchDirectory(RESEARCH_DIR);
-}
-export function researchStorageInfo(){
-  return {directory:RESEARCH_DIR,files:[
-    TRADING_DECISIONS_FILE,REJECTED_SIGNALS_FILE,TRADE_JOURNEYS_FILE,
-    INSTITUTIONAL_EVIDENCE_FILE,DAILY_SUMMARY_FILE
-  ].map(file=>({name:path.basename(file),bytes:fs.existsSync(file)?fs.statSync(file).size:0}))};
-}
-/** Bounded per-trade periodic evidence, including warning and stale-data status. */
-export function logInstitutionalEvidence(record:any){
-  if(!record||!record.trade_id||!record.timestamp)return;
-  memoryInstitutional.unshift(record);
-  if(memoryInstitutional.length>700)memoryInstitutional.length=700;
-  appendJsonlSafe(INSTITUTIONAL_EVIDENCE_FILE,record);
-}
-export function getInstitutionalEvidenceData(limit=100){
-  return memoryInstitutional.slice(0,Math.max(0,Math.min(700,Math.floor(limit)||100)));
-}
 
 // Passive tracking maps (Zero Extra API Requests)
 const pendingRejectedMap = new Map<string, any>();
@@ -157,13 +60,7 @@ let cachedSummary: any = null;
 
 function appendJsonlSafe(filePath: string, obj: any) {
    try {
-      if(researchRunId!==null)obj.paperRunId=researchRunId;
-      // Live dashboard caches still update; only completed-trade records and summaries go to disk.
-      if(filePath!==TRADING_DECISIONS_FILE&&filePath!==DAILY_SUMMARY_FILE)return;
       const line = JSON.stringify(obj) + "\n";
-      // Append-only SQLite history survives deployment and is queryable by version.
-      persistEvent(path.basename(filePath,".jsonl"),obj,
-        String(obj?.strategy_revision||obj?.revision||obj?.strategyRevision||"unknown"));
       fs.appendFile(filePath, line, "utf8", (err) => {
          if (err && !hasLoggedWriteError) {
             hasLoggedWriteError = true;
@@ -179,7 +76,6 @@ function appendJsonlSafe(filePath: string, obj: any) {
 }
 
 function rewriteJsonlSafe(filePath: string, items: any[]) {
-   if(filePath!==TRADING_DECISIONS_FILE&&filePath!==DAILY_SUMMARY_FILE)return;
    try {
       const content = items.map(item => JSON.stringify(item)).join("\n") + "\n";
       fs.writeFile(filePath, content, "utf8", (err) => {
@@ -478,20 +374,20 @@ export function classifyEntryQuality(trade: any): EntryQualityType {
    if (trade.direction === "SHORT" && loc && loc.distanceToSupportPct < 0.002) {
       return "BAD_LOCATION";
    }
-   if (trade.score < 7.0 || timingGate?.state === "WAITING_FOR_CONFIRMATION") {
+   if (trade.reasoning?.entryQuality?.cvdState === "OPPOSING") {
       return "WEAK_CONFIRMATION";
    }
-   // V4 has no legacy numeric score. Classify the recorded entry evidence,
-   // not the later outcome, and never call missing live tape GOOD_ENTRY.
-   const tape = trade.priceData?.entryTapeShadow;
-   if (tape?.revision === "TAPE_SHADOW_V1") {
-      if (tape.state === "OPPOSED") return "CONFLICTED_FLOW";
-      if (tape.state === "WEAK_OR_NEUTRAL") return "WEAK_CONFIRMATION";
-      if (tape.state === "CONFIRMED") return "GOOD_ENTRY";
-      return "UNKNOWN";
+   if ((timingGate?.state === "IN_TIME" && flow?.persistenceState === "ALIGNED") ||
+       (timingGate?.state === "CONFIRMED" && flow?.persistenceState === "STRONG")) {
+      return "GOOD_ENTRY";
    }
-   if (trade.strategyRevision === "BIDIRECTIONAL_REGIME_REVERSAL_V4_PAPER" && !Number.isFinite(trade.score)) return "UNKNOWN";
-   return "GOOD_ENTRY";
+   if (timingGate?.state === "EARLY_FLOW_REVERSAL" && flow?.persistenceState === "EARLY_REVERSAL") {
+      return "GOOD_ENTRY";
+   }
+   if (timingGate?.state === "WAITING_FOR_CONFIRMATION" || flow?.persistenceState === "MODERATE") {
+      return "WEAK_CONFIRMATION";
+   }
+   return "UNKNOWN";
 }
 
 // ----------------------------------------------------------------------------
@@ -810,8 +706,7 @@ export function updateRejectedSignalsOutcomes(symbol: string, currentPrice: numb
    }
 
    if (needsRewrite) {
-      // Keep historic journal append-only. Outcome revisions are appended, never overwrite another run.
-      if(researchRunId===null)rewriteJsonlSafe(REJECTED_SIGNALS_FILE, memoryRejected);
+      rewriteJsonlSafe(REJECTED_SIGNALS_FILE, memoryRejected);
       updateSummaries(null);
    }
 }
@@ -880,14 +775,15 @@ export function logTradeDecision(trade: any, exitContext: {
          schema_version: SCHEMA_VERSION,
          bot_version: BOT_VERSION,
          event_type: "TRADING_DECISION",
-         strategy_revision: trade.strategyRevision || "legacy",
-         execution_mode: trade.executionMode || "PAPER",
          trade_id: tradeId,
          timestamp_entry: trade.entryTime,
          timestamp_exit: exitTime.toISOString(),
          symbol: trade.symbol,
          exchange: "Binance Futures (Paper)",
-         timeframe: trade.timeframe || "1m",
+         timeframe: "15m",
+         entry_timeframe: trade.reasoning?.entryTimeframe || "NOT_RECORDED",
+         candles_before_entry_timeframe: trade.reasoning?.entryTimeframe || "NOT_RECORDED",
+         candles_during_trade_timeframe: "15m",
          side: trade.direction,
          signal_type: trade.setupType || "BREAKOUT_MOMENTUM",
          market_regime: marketRegimeContext.strategy_regime,
@@ -895,9 +791,9 @@ export function logTradeDecision(trade: any, exitContext: {
          // ═══ ENTRY TIMING & REGIME ANALYTICS ═══
          entry_timing: entryTiming,
          market_context: marketRegimeContext,
-         timing_gate_state: trade.reasoning?.timingGate?.state || "CONFIRMED",
-         flow_persistence_state: trade.reasoning?.flow?.persistenceState || "MODERATE",
-         flow_persistence_score: trade.reasoning?.flow?.persistenceScore ?? null,
+         timing_gate_state: trade.reasoning?.timingGate?.state || "NOT_RECORDED",
+         flow_persistence_state: trade.reasoning?.flow?.persistenceState || "NOT_RECORDED",
+         flow_persistence_score: Number.isFinite(trade.reasoning?.flow?.persistenceScore) ? trade.reasoning.flow.persistenceScore : null,
          entry_quality: entryQuality,
 
          entry_price: entryPrice,
@@ -916,8 +812,6 @@ export function logTradeDecision(trade: any, exitContext: {
          holding_time_seconds: holdingSeconds,
          result,
          exit_reason: exitContext.exitReason,
-         institutional_exit_evidence:trade.latestInstitutionalWarning||null,
-         last_institutional_market_snapshot:trade.institutionalContext||null,
          confidence_score: trade.score,
 
          // ═══ EXCURSION METRICS ═══
@@ -953,6 +847,12 @@ export function logTradeDecision(trade: any, exitContext: {
             alternative_scenario: trade.reasoning?.scenario?.alternative?.type || null,
             indicators_at_entry: trade.priceData || null,
             orderflow_at_entry: trade.whaleData || null,
+            futures_flow_at_entry: trade.reasoning?.futuresFlowAtEntry || null,
+            open_interest_change_at_entry: Number.isFinite(trade.reasoning?.openInterestChangeAtEntry) ? trade.reasoning.openInterestChangeAtEntry : null,
+            order_book_at_entry: trade.reasoning?.orderBookAtEntry || null,
+            liquidation_flow_at_entry: trade.reasoning?.liquidationFlowAtEntry || null,
+            institutional_evidence_at_entry: trade.reasoning?.institutional || null,
+            entry_quality_at_entry: trade.reasoning?.entryQuality || null,
             location_at_entry: trade.reasoning?.location || null
          },
          
@@ -978,9 +878,6 @@ export function logTradeDecision(trade: any, exitContext: {
 export function logTradeJourneySnapshot(trade: any, currentPrice: number, pnl: number) {
    try {
       const now = Date.now();
-      // Avoid frequent disk writes: retain a periodic snapshot only.
-      if(now-(trade.__journeySnapshotAt||0)<30000)return;
-      trade.__journeySnapshotAt=now;
       const entry = trade.entry || currentPrice;
       if (trade.highestPrice === undefined) {
          trade.highestPrice = entry;
@@ -1010,8 +907,7 @@ export function logTradeJourneySnapshot(trade: any, currentPrice: number, pnl: n
          profit_r: Number((trade.profitR || 0).toFixed(2)),
          distance_to_sl: Math.abs(currentPrice - trade.sl),
          distance_to_tp1: Math.abs(currentPrice - trade.tp1),
-         be_done: trade.be_done || false,
-         institutional_warning:trade.latestInstitutionalWarning||null
+         be_done: trade.be_done || false
       };
 
       memoryJourneys.unshift(journeyItem);
@@ -1190,11 +1086,7 @@ function updateSummaries(lastTrade: any) {
             by_symbol: bySymbol
          },
          directional_accuracy_report: {
-            total_predictions: allTrades.length,
-            evaluated_predictions_5m: eval5m,
-            evaluated_predictions_15m: eval15m,
-            evaluated_predictions_30m: eval30m,
-            evaluated_predictions_60m: eval60m,
+            total_predictions: eval15m,
             correct_direction_5m: correct5m,
             directional_accuracy_5m: eval5m > 0 ? Number(((correct5m / eval5m) * 100).toFixed(1)) : 0,
             correct_direction_15m: correct15m,
@@ -1264,9 +1156,8 @@ export function getTradeJourneysData(limit: number = 100) {
 
 export function getPerformanceSummaryData() {
    if (cachedSummary) return cachedSummary;
-   if(researchRunId!==null){updateSummaries(null);if(cachedSummary)return cachedSummary;}
    try {
-      if (researchRunId===null && fs.existsSync(PERFORMANCE_SUMMARY_FILE)) {
+      if (fs.existsSync(PERFORMANCE_SUMMARY_FILE)) {
          return JSON.parse(fs.readFileSync(PERFORMANCE_SUMMARY_FILE, "utf8"));
       }
    } catch (e) {}
@@ -1287,7 +1178,6 @@ export function getFullExportBundle() {
       performance_summary: getPerformanceSummaryData(),
       trading_decisions: memoryDecisions,
       rejected_signals: memoryRejected,
-      trade_journeys: memoryJourneys,
-      institutional_evidence: memoryInstitutional
+      trade_journeys: memoryJourneys
    };
 }

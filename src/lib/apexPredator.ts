@@ -1,723 +1,1703 @@
-/**
- * BeastBotSniper PAPER runtime — adaptive verified-entry engine.
- * Signal -> next fully closed minute -> 5m/15m confirmation -> Binance
- * executable quote + real book + 5m OI history + net cost veto -> PAPER trade.
- * No guarantee of profitable trades; all observations must be live/complete.
- */
 import axios from "axios";
-import crypto from "node:crypto";
-import { listAllUsdmPerpetuals, nextCoverageBatch } from "./futuresUniverse.js";
-import { WaveRadar, scheduleRadarBatch } from "./waveRadar.js";
-import { fetchExecutionQuote, syncExecutionQuoteSymbols, executionQuoteHealth } from "./executionQuotes.js";
-import { markTrade, closedCandles, tightenStop } from "./tradingIntegrity.js";
-import { adaptiveStopCandidate } from "./adaptiveRegimeStrategy.js";
-import {bidirectionalProfitStop,BIDIRECTIONAL_REVISION,type BidirectionalSignal} from "./bidirectionalRegimeEngine.js";
-import {validQuote} from "./tradingIntegrity.js";
-import { evaluateReversal } from "./institutionalReversal.js";
-import {persistSnapshot,persistenceStatus,persistReplayEvent,rotatePaperRun,type ReplayKind} from "./durableStore.js";
-import { costAwareProfitLock } from "./entryExitSafeguards.js";
-import { syncInstitutionalSymbols, refreshInstitutionalEvidence, institutionalSnapshot, institutionalHealth } from "./institutionalMarketFeed.js";
-import { FLEX_REVISION } from "./flexInstitutional15m.js";
-import {DIRECTION_REVISION} from "./directionConfirmation.js";
-import {FLOW_REVISION,FLOW_TARGET_R,FLOW_MAX_HOLD_MS,FLOW_VALID_MS,FLOW_REFERENCE_SYMBOLS,flowEligible,closedHour,return3h,relativeRank,evaluateFlowDivergence,flowCostGate,flowExitPlan,type FlowSignal} from "./flowDivergence.js";
-const ADAPTIVE_STRATEGY_ID = FLOW_REVISION;
-// Passive, time-stamped evidence storage. Never feeds values back into decisions.
-function archive(kind:ReplayKind,symbol:string,data:unknown,tradeId?:string,sourceMs?:number){
-  persistReplayEvent(kind,{symbol,tradeId,sourceMs,revision:ADAPTIVE_STRATEGY_ID,data:{...(data as object),paperRunId:runId}});
-}
-function tradeArchiveId(t:{symbol:string;entryTime:string}){
-  return t.symbol+"_"+new Date(t.entryTime).getTime();
-}
+import { calcEMA, calcATR, calcADX, calcMACD, calcRSI, calcSupertrend } from "./indicators.js";
+
 import {
-  isStrongFlowTradingHour,
-  isValidStrongFlowTradingSchedule, STRONG_FLOW_DEFAULT_TRADING_SCHEDULE,
-  type StrongFlowTradingSchedule,
-  STRONG_FLOW_MAX_CONCURRENT,
-  type StrongFlowBar
-} from "./strongFlowStrategy.js";
-import {
-  extractEntryTiming, extractMarketRegimeContext, formatCandles,
-  registerTradeForDirectionTracking, updateDirectionTracking,
-  logTradeJourneySnapshot, logTradeDecision, logInstitutionalEvidence, setResearchRun
+   logRejectedSignal,
+   logTradeDecision,
+   logTradeJourneySnapshot,
+   formatCandles,
+   updateRejectedSignalsOutcomes,
+   extractEntryTiming,
+   extractMarketRegimeContext,
+   registerTradeForDirectionTracking,
+   updateDirectionTracking
 } from "./researchLogger.js";
 
-const FAPI = "https://fapi.binance.com";
-const MAX_DAILY_LOSS = 0.04;
-const SCAN_INTERVAL_MS = 15_000;
-const SCAN_CONCURRENCY = 8; // bound parallel klines requests / Railway resource use
-const PROTECT_INTERVAL_MS = 2_000;
-const MAX_DASHBOARD_TRADES = 150;
-const ADAPTIVE_RISK_FRACTION = 0.0035; // 0.35% paper position risk; 4% daily cap
-let institutionalMonitoringEnabled=false;
-// User-configurable. Default ON on boot; no persistent Railway volume currently.
-let liveWebsocketEnabled=true;
-function desiredMarketSymbols(){
-  const activeSymbols=activeTrades.map(t=>String(t.symbol));
-  const candidates=liveWebsocketEnabled?[...pendingSignals.keys()]:[];
-  return [...new Set([...activeSymbols,...candidates])].slice(0,40);
+import { evaluateExecutionFilter } from "./executionFilter.js";
+import { evaluateInstitutionalMarket, evaluateInstitutionalExit } from "./institutionalMarketEngine.js";
+import { evaluateEntryQuality } from "./entryQualityEngine.js";
+import { startFuturesWaveFeed, stopFuturesWaveFeed, getFuturesTapeFlow, getFuturesWaveCandidates, getFuturesLiquidationFlow, getFuturesWaveFeedStatus } from "./futuresWaveFeed.js";
+import { evaluateTriRegimeExecution, detectMacroRegime, TriRegimeEvaluationResult } from "./triRegimeEngine.js";
+import { evaluateHitAndRunPolicy } from "./hitAndRunPolicy.js";
+export { evaluateExecutionFilter, evaluateTriRegimeExecution, detectMacroRegime };
+
+const BINANCE_FAPI = "https://fapi.binance.com";
+let watcherInterval: NodeJS.Timeout | null = null;
+let activeTrades: any[] = [];
+let todaysStats = { count: 0, wins: 0, losses: 0, pnl: 0, sumR: 0 };
+let statsDay = new Date().toISOString().slice(0, 10);
+let botActive = false;
+let isLoopRunning = false;
+
+// ═══ INSTITUTIONAL ANTI-CHURN & SNIPER QUALITY GUARD ═══
+// Prevents symbol ping-pong and repeated entries on bleeding pairs without capping profitable volume
+const closedSymbolCooldown = new Map<string, number>();
+const symbolLossStreak = new Map<string, number>();
+const symbolLastTradeInfo = new Map<string, { direction: string; exitTime: number; isLoss: boolean }>();
+
+export function isSymbolInCooldown(symbol: string): boolean {
+   const expireAt = closedSymbolCooldown.get(symbol);
+   if (!expireAt) return false;
+   if (Date.now() >= expireAt) {
+      closedSymbolCooldown.delete(symbol);
+      return false;
+   }
+   return true;
 }
-function syncMarketSubscriptions(){
-  const symbols=desiredMarketSymbols();
-  syncInstitutionalSymbols(symbols,liveWebsocketEnabled);
-  syncExecutionQuoteSymbols([...new Set([...activeTrades.map(t=>String(t.symbol)),...symbols,...hotWatchlist])].slice(0,40));
+
+export function isDirectionInAntiPingPong(symbol: string, direction: string): { blocked: boolean; reason?: string } {
+   const lastTrade = symbolLastTradeInfo.get(symbol);
+   if (!lastTrade) return { blocked: false };
+   const elapsed = Date.now() - lastTrade.exitTime;
+   
+   // If the previous trade was a loss within the last 30 minutes:
+   if (lastTrade.isLoss && elapsed < 30 * 60 * 1000) {
+      // 1. Hard block if attempting to flip direction (e.g., LONG -> SHORT -> LONG chop cycle)
+      if (lastTrade.direction !== direction) {
+         return {
+            blocked: true,
+            reason: `ANTI_PING_PONG_VETO: Previous ${lastTrade.direction} on ${symbol} closed at a loss ${(elapsed / 60000).toFixed(1)}m ago. Flipping to ${direction} is strictly prohibited in chop zones.`
+         };
+      }
+      // 2. Also block re-entering the same losing direction within 20m minimum
+      if (elapsed < 20 * 60 * 1000) {
+         return {
+            blocked: true,
+            reason: `POST_LOSS_COOLDOWN: Previous ${lastTrade.direction} on ${symbol} was a loss ${(elapsed / 60000).toFixed(1)}m ago. 20m minimum cooldown active.`
+         };
+      }
+   }
+   return { blocked: false };
 }
-const reversalDiagnostics={observations:0,warnings:0,earlyExits:0,incomplete:0};
-let active = true; // PAPER-only auto-start after deployment
-let scanning = false;
-let protecting = false;
-let scanTimer: ReturnType<typeof setInterval> | null = null;
-let protectTimer: ReturnType<typeof setInterval> | null = null;
+
+export function setSymbolCooldown(symbol: string, isWin: boolean, lastDirection?: string, durationMs?: number) {
+   const now = Date.now();
+   if (isWin) {
+      symbolLossStreak.delete(symbol);
+      symbolLastTradeInfo.set(symbol, { direction: lastDirection || "UNKNOWN", exitTime: now, isLoss: false });
+      const duration = durationMs ?? (5 * 60 * 1000); // 5 min breather after win
+      closedSymbolCooldown.set(symbol, now + duration);
+   } else {
+      const streak = (symbolLossStreak.get(symbol) || 0) + 1;
+      symbolLossStreak.set(symbol, streak);
+      symbolLastTradeInfo.set(symbol, { direction: lastDirection || "UNKNOWN", exitTime: now, isLoss: true });
+      
+      // Escalating cooldown based on streak
+      let duration = 20 * 60 * 1000; // 20m default on 1st loss
+      if (streak === 2) duration = 45 * 60 * 1000; // 45m on 2nd loss
+      else if (streak >= 3) duration = 120 * 60 * 1000; // 2 hours penalty if symbol bleeds 3x
+      
+      if (durationMs) duration = durationMs;
+      closedSymbolCooldown.set(symbol, now + duration);
+   }
+}
+
+export function clearSymbolCooldowns() {
+   closedSymbolCooldown.clear();
+   symbolLossStreak.clear();
+   symbolLastTradeInfo.clear();
+}
+
+// ═══ CONFIGURATION ═══
+let WATCHLIST: string[] = [
+   "BTCUSDT", "ETHUSDT", "SOLUSDT", "AVAXUSDT",
+   "LINKUSDT", "INJUSDT", "ARBUSDT", "CRVUSDT",
+   "AAVEUSDT", "OPUSDT"
+];
+let HOT_WATCHLIST: string[] = [
+   "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT",
+   "SUIUSDT", "NEARUSDT", "AVAXUSDT", "DOGEUSDT"
+];
+let currentBatchIndex = 0;
+let lastWatchlistUpdate = 0;
+let lastHotWatchlistUpdate = 0;
+
+
+const MIN_RR_REQUIRED = 2.5;
+const TP1_R = 0.75;
+const TP2_R = 1.80;
+const TP3_R = 3.50;
+const MAX_OPEN_TRADES = 6;
+const MAX_DAILY_LOSS = 0.040;
+const BEST_HOURS_UTC = [12, 13, 14, 15, 16, 17, 18, 19, 20];
+const AVOID_HOURS = [22, 23, 0, 1, 2, 3, 4, 5, 6, 7];
+
 let virtualBalance = 1000;
 let initialVirtualBalance = 1000;
-let runId:string|null=null,runStartedAt:string|null=null,runRevision:string=ADAPTIVE_STRATEGY_ID;
-const buildId=process.env.RAILWAY_GIT_COMMIT_SHA||ADAPTIVE_STRATEGY_ID;
-let runBuildId=buildId,archiveOnUpdate=true,rolloverPending=false,rolling=false;
-let replayStartId=0,eventStartId=0;
-let rolloverError:string|null=null;
-let runTotals={count:0,wins:0,losses:0,breakeven:0,fees:0,pnl:0};
-let maxOpenTrades = STRONG_FLOW_MAX_CONCURRENT;
-let scanBatchSize = 0; // AUTO: visit every available futures symbol per full round
-let feeRate = 0.0004;
-let slippageRate = 0.0002;
-let tradingSchedule: StrongFlowTradingSchedule = {...STRONG_FLOW_DEFAULT_TRADING_SCHEDULE,mode:"ALWAYS"};
+let maxOpenTradesConfig = 6;
+
+// New Config
 let haltProfitEnabled = false;
 let haltProfitTarget = 150;
 let haltLossEnabled = false;
 let haltLossTarget = 50;
-let currentBatchIndex = 0;
-let lastUniverseUpdate = 0;
-let scanBackoffUntil = 0;
-let scanPassStartedAt = 0;
-let scanPassAttempted = new Set<string>();
-let scanPassSucceeded = new Set<string>();
-let completedScanPasses = 0;
-let lastCompletedScanPass: null | {time:string; durationMs:number; attempted:number; succeeded:number; failed:number; universeSize:number} = null;
-let lastBatchAttempted = 0;
-let lastBatchSucceeded = 0;
-let dayKey = new Intl.DateTimeFormat("en-CA", {timeZone:"Africa/Tripoli"}).format(new Date());
-let today = {count:0,wins:0,losses:0,pnl:0,sumR:0};
-let watchlist: string[] = ["BTCUSDT","ETHUSDT","SOLUSDT","AVAXUSDT","LINKUSDT","SUIUSDT"];
-let hotWatchlist: string[] = [];
-const waveRadar=new WaveRadar();
-const activeTrades: any[] = [];
-const closedTrades: any[] = [];
-const logs: any[] = [];
-const audits: any[] = [];
-const lastSignalTime = new Map<string,number>();
-const pendingSignals = new Map<string,BidirectionalSignal>();
-let rankHour=0, completedHour=0, rankFrozen=false;
-const rankReference=new Map<string,number>();
-const rankBars=new Map<string,StrongFlowBar[]>();
-const evaluated15m=new Map<string,number>();
-const cooldownUntil = new Map<string,number>();
-const diagnostics = {opened:0,quoteErrors:0,scanErrors:0,depthErrors:0,openInterestErrors:0,
-  rateLimitEvents:0,protectionCycles:0,lastProtectionAt:0,lastReason:"",
-  reasons:{} as Record<string,number>,quoteErrorReasons:{} as Record<string,number>,
-  candidatesStaged:0,candidatesConfirmed:0};
+let smartBtcHoldEnabled = true;
+let btcVolThresholdStr = "0.80";
+let slAtrMultiplier = 1.3;
+let geniusMode = true;
+let pullbackSniperEnabled = true;
+let freeTradeSlotEnabled = true;
+let scanBatchSize = 25;
+let feeRate = 0.0004; // 0.04% default Binance VIP0 taker fee
+let slippageRate = 0.0002; // 0.02% estimated market slippage
 
-export function addLog(message: string, type: "info"|"warn"|"success"|"error"="info") {
-  logs.unshift({time:new Date().toISOString(),msg:message,type});
-  if (logs.length>200) logs.length=200;
-  console.log("[STRONG_FLOW] "+message);
-}
-function audit(symbol:string,side:string,reason:string,allowed:boolean) {
-  diagnostics.lastReason=reason;
-  diagnostics.reasons[reason]=(diagnostics.reasons[reason]||0)+1;
-  audits.unshift({time:new Date().toISOString(),revision:ADAPTIVE_STRATEGY_ID,symbol,side,reason,allowed});
-  if(audits.length>200) audits.length=200;
-}
-export function getCandidateAudit(){return audits;}
-export function getLogs(){return logs;}
-export function getTrades(){return activeTrades;}
-export function getClosedTrades(){return closedTrades;}
-export function isActive(){return active;}
-export function setActive(value:boolean){active=Boolean(value);addLog("BOT ACTIVE: "+active);persistEngineSnapshot();}
-/** Prevent correlated exposure through the same asset's USDT/USDC contracts. */
-function underlying(symbol:string){return symbol.replace(/(?:USDT|USDC)$/,"");}
-function hasUnderlyingOpen(symbol:string){
-  return activeTrades.some(t=>underlying(String(t.symbol))===underlying(symbol));
-}
-export function isSymbolInCooldown(symbol:string) {
-  const key=underlying(symbol),now=Date.now();
-  let blocked=false;
-  for(const [contract,until] of cooldownUntil){
-    if(now>=until)cooldownUntil.delete(contract);
-    else if(underlying(contract)===key)blocked=true;
+// Libya Trading Schedule Config (GMT+2)
+let scheduleEnabled = false; // Default false to allow 24/7 continuous crypto futures scanning across all market sessions
+let libyaOpen1 = 10;
+let libyaClose1 = 14;
+let libyaOpen2 = 15.5;
+let libyaClose2 = 18;
+
+const logs: any[] = [];
+let closedTrades: any[] = [];
+
+let apexPredatorStats: any = {
+  totalEvaluations: 0,
+  totalLongScanned: 0,
+  totalShortScanned: 0,
+  acceptedLongs: 0,
+  acceptedShorts: 0,
+  pullbackSetups: 0,
+  breakoutSetups: 0,
+  rules: {
+    market_context: { passed: 0, failed: 0 },
+    whale_reader: { passed: 0, failed: 0 },
+    price_structure: { passed: 0, failed: 0 },
+    momentum_ignition: { passed: 0, failed: 0 },
   }
-  return blocked;
+};
+
+const institutionalStateBySymbol = new Map<string, { state: string; direction: string }>();
+
+export function resetAccountState() {
+  virtualBalance = 1000;
+  initialVirtualBalance = 1000;
+  todaysStats = { count: 0, wins: 0, losses: 0, pnl: 0, sumR: 0 };
+  clearSymbolCooldowns();
+  closedTrades = closedTrades.filter(t => t.symbol !== 'AMZNUSDT' && !((t.pos || t.initialPos) > 100));
+  activeTrades = activeTrades.filter(t => t.symbol !== 'AMZNUSDT');
+  addLog(`✨ [ACCOUNT REFRESH] تم تطهير الصفقات الشاذة وإعادة ضبط رصيد الحساب إلى $1,000 وتصفير فترات التهدئة وإلغاء قفل الخسارة اليومية.`, 'success');
 }
-export function setSymbolCooldown(symbol:string,isWin:boolean,durationMs?:number) {
-  cooldownUntil.set(symbol,Date.now()+(durationMs??(isWin?300_000:600_000)));
+
+export function updateConfig(balance: number, maxTrades: number, opts?: any) {
+  initialVirtualBalance = balance;
+  if (opts?.resetAccount || (closedTrades.length === 0 && activeTrades.length === 0)) {
+     virtualBalance = balance;
+     todaysStats = { count: 0, wins: 0, losses: 0, pnl: 0, sumR: 0 };
+  }
+  maxOpenTradesConfig = maxTrades;
+  if (opts) {
+      if (opts.haltProfitEnabled !== undefined) haltProfitEnabled = opts.haltProfitEnabled;
+      if (opts.haltProfitTarget !== undefined) haltProfitTarget = opts.haltProfitTarget;
+      if (opts.haltLossEnabled !== undefined) haltLossEnabled = opts.haltLossEnabled;
+      if (opts.haltLossTarget !== undefined) haltLossTarget = opts.haltLossTarget;
+      if (opts.smartBtcHoldEnabled !== undefined) smartBtcHoldEnabled = opts.smartBtcHoldEnabled;
+      if (opts.btcVolThresholdStr !== undefined) btcVolThresholdStr = opts.btcVolThresholdStr;
+      if (opts.slAtrMultiplier !== undefined) slAtrMultiplier = opts.slAtrMultiplier;
+      if (opts.geniusMode !== undefined) geniusMode = opts.geniusMode;
+      if (opts.pullbackSniperEnabled !== undefined) pullbackSniperEnabled = opts.pullbackSniperEnabled;
+      if (opts.freeTradeSlotEnabled !== undefined) freeTradeSlotEnabled = opts.freeTradeSlotEnabled;
+      if (opts.scanBatchSize !== undefined) scanBatchSize = Number(opts.scanBatchSize) || 25;
+      if (opts.feeRate !== undefined) feeRate = Number(opts.feeRate);
+      if (opts.slippageRate !== undefined) slippageRate = Number(opts.slippageRate);
+      if (opts.scheduleEnabled !== undefined) scheduleEnabled = opts.scheduleEnabled;
+      if (opts.libyaOpen1 !== undefined) libyaOpen1 = opts.libyaOpen1;
+      if (opts.libyaClose1 !== undefined) libyaClose1 = opts.libyaClose1;
+      if (opts.libyaOpen2 !== undefined) libyaOpen2 = opts.libyaOpen2;
+      if (opts.libyaClose2 !== undefined) libyaClose2 = opts.libyaClose2;
+  }
 }
-export function clearSymbolCooldowns(){cooldownUntil.clear();}
-export function resetDailyStatsIfNeeded(){
-  const d=new Intl.DateTimeFormat("en-CA",{timeZone:"Africa/Tripoli"}).format(new Date());
-  if(d!==dayKey){dayKey=d;today={count:0,wins:0,losses:0,pnl:0,sumR:0};}
+
+export function isLibyaTradingAllowed(): boolean {
+   if (!scheduleEnabled) return true;
+   const now = new Date();
+   const utcHour = now.getUTCHours();
+   const utcMin = now.getUTCMinutes();
+   const libyaHour = (utcHour + 2) % 24 + (utcMin / 60);
+
+   const inPeriod1 = (libyaHour >= libyaOpen1 && libyaHour < libyaClose1);
+   const inPeriod2 = (libyaHour >= libyaOpen2 && libyaHour < libyaClose2);
+
+   return inPeriod1 || inPeriod2;
 }
-function floatingPnl(){return activeTrades.reduce((n,t)=>n+(Number(t.pnl)||0),0);}
-function netPnl(){return virtualBalance-initialVirtualBalance+floatingPnl();}
-function riskedDollars(){
-  return activeTrades.reduce((sum,t)=>{
-    const stopExposure=Math.max(0,(t.direction==="LONG"?t.entry-t.sl:t.sl-t.entry)*t.pos);
-    return sum+stopExposure+t.entry*t.pos*2*(feeRate+slippageRate);
-  },0);
+
+export function addLog(msg: string, type: 'info'|'warn'|'success'|'error' = 'info') {
+   console.log(`[APEX] ${msg}`);
+   logs.unshift({ time: new Date().toISOString(), msg, type });
+   if (logs.length > 200) logs.pop();
 }
-/** New V4 daily risk is isolated; legacy cash losses and open exposure remain real. */
-function dailyRiskRemaining(){
-  return Math.max(0,initialVirtualBalance*MAX_DAILY_LOSS+Math.min(0,today.pnl)-riskedDollars());
+
+export function resetDailyStatsIfNeeded() {
+   const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Tripoli' }).format(new Date());
+   if (today !== statsDay) {
+      todaysStats = {
+         count: 0,
+         wins: 0,
+         losses: 0,
+         pnl: 0,
+         sumR: 0
+      };
+      statsDay = today;
+      addLog(`📅 Daily statistics reset (Libya 00:00: ${today})`, "info");
+   }
 }
-function entryReadiness(){
-  const reasons:string[]=[];
-  if(!active)reasons.push("BOT_PAUSED");
-  if(rolloverPending||rolling)reasons.push("PAPER_ARCHIVE_PENDING");
-  if(!isStrongFlowTradingHour(new Date(),tradingSchedule))reasons.push("OUTSIDE_TRADING_HOURS");
-  if(!Number.isFinite(virtualBalance)||virtualBalance<=0)reasons.push("INVALID_ACCOUNT_BALANCE");
-  if(activeTrades.length>=Math.min(maxOpenTrades,STRONG_FLOW_MAX_CONCURRENT))reasons.push("MAX_CONCURRENT_TRADES");
-  if(today.pnl+floatingPnl()<=-initialVirtualBalance*MAX_DAILY_LOSS)reasons.push("DAILY_LOSS_LIMIT");
-  const cumulativeNetPnl=netPnl();
-  if(haltProfitEnabled&&cumulativeNetPnl>=haltProfitTarget)reasons.push("ACCOUNT_PROFIT_HALT");
-  if(haltLossEnabled&&cumulativeNetPnl<=-haltLossTarget)reasons.push("ACCOUNT_LOSS_HALT");
-  const dailyRiskBudget=dailyRiskRemaining();
-  const maxNewRiskDollars=Math.min(virtualBalance*ADAPTIVE_RISK_FRACTION,dailyRiskBudget);
-  const minNewRiskDollars=initialVirtualBalance*0.003;
-  if(maxNewRiskDollars<minNewRiskDollars)reasons.push("INSUFFICIENT_RISK_BUDGET");
-  return {canOpenTrade:reasons.length===0,blockedReasons:reasons,
-    strategyRevision:ADAPTIVE_STRATEGY_ID,
-    dailyPnl:today.pnl,dailyLossCapDollars:initialVirtualBalance*MAX_DAILY_LOSS,
-    dailyRiskBudget,maxNewRiskDollars,minNewRiskDollars,
-    accountNetPnl:cumulativeNetPnl,activeExposureDollars:riskedDollars()};
+
+export function getLogs() { return logs; }
+export function getTrades() { return activeTrades; }
+export function getClosedTrades() { return closedTrades; }
+export function getStats() { 
+  const freeTradesCount = activeTrades.filter(t => t.be_done).length;
+  const riskedTradesCount = activeTrades.filter(t => !t.be_done).length;
+
+  return { 
+    ...apexPredatorStats,
+    balance: virtualBalance,
+    initialBalance: initialVirtualBalance,
+    maxOpenTrades: maxOpenTradesConfig,
+    haltProfitEnabled,
+    haltProfitTarget,
+    haltLossEnabled,
+    haltLossTarget,
+    smartBtcHoldEnabled,
+    btcVolThresholdStr,
+    slAtrMultiplier,
+    geniusMode,
+    pullbackSniperEnabled,
+    freeTradeSlotEnabled,
+    scanBatchSize,
+    feeRate,
+    slippageRate,
+    freeTradesCount,
+    riskedTradesCount,
+    watchlistLength: WATCHLIST.length,
+    hotWatchlistLength: HOT_WATCHLIST.length,
+    hotWatchlist: HOT_WATCHLIST.slice(0, 8),
+    currentBatchProgress: `${Math.min(currentBatchIndex, WATCHLIST.length)} / ${WATCHLIST.length}`,
+    scheduleEnabled,
+    libyaOpen1,
+    libyaClose1,
+    libyaOpen2,
+    libyaClose2,
+    isSleeping: !isLibyaTradingAllowed(),
+    today: todaysStats 
+  }; 
 }
-function entryBlocked(){return !entryReadiness().canOpenTrade;}
-/** Storage-only snapshot. This does not inspect or alter trading decisions. */
-export function engineStateSnapshot(){
-  return {schemaVersion:1,revision:ADAPTIVE_STRATEGY_ID,storagePolicy:"trade-ledger-only-v1",savedAt:new Date().toISOString(),
-    active,virtualBalance,initialVirtualBalance,balance:virtualBalance,
-    runId,runStartedAt,runRevision,runBuildId,archiveOnUpdate,rolloverPending,replayStartId,eventStartId,runTotals:{...runTotals},
-    maxOpenTrades,scanBatchSize,feeRate,slippageRate,liveWebsocketEnabled,
-    tradingSchedule:{...tradingSchedule},haltProfitEnabled,haltProfitTarget,
-    haltLossEnabled,haltLossTarget,dayKey,today:{...today},
-    todayRiskStrategyRevision:ADAPTIVE_STRATEGY_ID,
-    activeTrades,closedTrades,logs:logs.slice(0,200),audits:audits.slice(0,200),
-    lastSignalTime:[...lastSignalTime],pendingSignals:[...pendingSignals],
-    cooldownUntil:[...cooldownUntil],diagnostics:{...diagnostics},
-    reversalDiagnostics:{...reversalDiagnostics}};
-}
-export function persistEngineSnapshot(){if(!rolling)persistSnapshot(engineStateSnapshot());}
-export function restoreEngineState(s:any){
-  if(!s || s.schemaVersion!==1)throw Error("Unsupported durable PAPER snapshot");
-  if(!(Number.isFinite(s.virtualBalance)&&s.virtualBalance>=0&&
-       Number.isFinite(s.initialVirtualBalance)&&s.initialVirtualBalance>0)||
-     !Array.isArray(s.activeTrades)||!Array.isArray(s.closedTrades))
-    throw Error("Invalid PAPER balance or trade collection in durable snapshot");
-  virtualBalance=s.virtualBalance;initialVirtualBalance=s.initialVirtualBalance;
-  runId=typeof s.runId==="string"?s.runId:null;runStartedAt=s.runStartedAt||null;
-  runRevision=s.runRevision||s.revision||ADAPTIVE_STRATEGY_ID;runBuildId=s.runBuildId||runRevision;
-  archiveOnUpdate=s.archiveOnUpdate!==false;rolloverPending=s.rolloverPending===true;
-  replayStartId=Number(s.replayStartId)||0;eventStartId=Number(s.eventStartId)||0;
-  runTotals=s.runTotals?{...s.runTotals}:{count:s.closedTrades.length,wins:s.closedTrades.filter((t:any)=>t.finalPnl>0).length,losses:s.closedTrades.filter((t:any)=>t.finalPnl<0).length,breakeven:s.closedTrades.filter((t:any)=>t.finalPnl===0).length,fees:s.closedTrades.reduce((n:number,t:any)=>n+(Number(t.totalFees)||0),0),pnl:s.virtualBalance-s.initialVirtualBalance};
-  setResearchRun(runId);
-  active=typeof s.active==="boolean"?s.active:true;
-  activeTrades.splice(0,activeTrades.length,...s.activeTrades);
-  closedTrades.splice(0,closedTrades.length,...s.closedTrades.slice(0,MAX_DASHBOARD_TRADES));
-  if(Array.isArray(s.logs))logs.splice(0,logs.length,...s.logs.slice(0,200));
-  if(Array.isArray(s.audits))audits.splice(0,audits.length,...s.audits.slice(0,200));
-  lastSignalTime.clear();
-  for(const pair of s.lastSignalTime||[]){if(Array.isArray(pair)&&pair.length===2&&Number.isFinite(pair[1]))lastSignalTime.set(pair[0],pair[1]);}
-  pendingSignals.clear();
-  // Old pending signals must never be restored into this engine.
-  cooldownUntil.clear();
-  for(const pair of s.cooldownUntil||[]){if(Array.isArray(pair)&&pair.length===2&&Number.isFinite(pair[1]))cooldownUntil.set(pair[0],pair[1]);}
-  if(s.diagnostics&&typeof s.diagnostics==="object")Object.assign(diagnostics,s.diagnostics);
-  if(s.reversalDiagnostics&&typeof s.reversalDiagnostics==="object")Object.assign(reversalDiagnostics,s.reversalDiagnostics);
-  if(typeof s.liveWebsocketEnabled==="boolean")liveWebsocketEnabled=s.liveWebsocketEnabled;
-  if(Number.isFinite(s.maxOpenTrades))maxOpenTrades=s.maxOpenTrades;
-  if(Number.isFinite(s.scanBatchSize))scanBatchSize=s.scanBatchSize;
-  if(Number.isFinite(s.feeRate))feeRate=s.feeRate;
-  if(Number.isFinite(s.slippageRate))slippageRate=s.slippageRate;
-  if(s.tradingSchedule&&isValidStrongFlowTradingSchedule(s.tradingSchedule))tradingSchedule={...s.tradingSchedule};
-  if(typeof s.haltProfitEnabled==="boolean")haltProfitEnabled=s.haltProfitEnabled;
-  if(Number.isFinite(s.haltProfitTarget))haltProfitTarget=s.haltProfitTarget;
-  if(typeof s.haltLossEnabled==="boolean")haltLossEnabled=s.haltLossEnabled;
-  if(Number.isFinite(s.haltLossTarget))haltLossTarget=s.haltLossTarget;
-  if(typeof s.dayKey==="string")dayKey=s.dayKey;
-  if(s.today&&typeof s.today==="object"&&Number.isFinite(s.today.pnl))today={...s.today};
-  resetDailyStatsIfNeeded();
-  // Keep the existing account daily loss ledger across strategy revisions.
-  for(const t of activeTrades)registerTradeForDirectionTracking(t);
-  addLog("Restored "+activeTrades.length+" open, "+closedTrades.length+
-    " recent closed PAPER positions and balance $"+virtualBalance.toFixed(2)+" from durable volume","success");
-}
-export function getStats(){
-  return {persistence:persistenceStatus(),
-    paperRun:{id:runId,startedAt:runStartedAt,revision:runRevision,buildId:runBuildId,archiveOnUpdate,rolloverPending,rolling,error:rolloverError,totals:{...runTotals}},
-    strategyRevision:ADAPTIVE_STRATEGY_ID,
-    strategyMode:"FLOW_PRICE_DIVERGENCE_1H",
-    executionMode:"PAPER",
-    legacyEnginesEnabled:false,
-    totalEvaluations:audits.length,
-    totalLongScanned:audits.filter(a=>a.side==="LONG").length,
-    totalShortScanned:audits.filter(a=>a.side==="SHORT").length,
-    acceptedLongs:audits.filter(a=>a.allowed&&a.side==="LONG").length,
-    acceptedShorts:audits.filter(a=>a.allowed&&a.side==="SHORT").length,
-    entryReadiness:entryReadiness(),
-    strategyPerformance:(()=>{
-      const v4=closedTrades.filter(t=>t.strategyRevision===ADAPTIVE_STRATEGY_ID);
-      const legacy=closedTrades.filter(t=>t.strategyRevision!==ADAPTIVE_STRATEGY_ID);
-      return {v4ClosedCount:runId?runTotals.count:v4.length,v4ClosedPnl:runId?runTotals.pnl:v4.reduce((s,t)=>s+(Number(t.finalPnl)||0),0),
-        legacyClosedCount:legacy.length,legacyClosedPnl:legacy.reduce((s,t)=>s+(Number(t.finalPnl)||0),0),
-        note:"Current PAPER run only; previous runs are excluded from balance and counters."};
-    })(),
-    rules:{signalFamilies:["EXPLOSION_UP","COLLAPSE_DOWN","UPTREND_CORRECTION_SHORT","DOWNTREND_CORRECTION_LONG"],
-      uniqueUnderlyingExposure:true,existingRiskLimitUnchanged:true},
-    diagnostics,pendingCandidates:pendingSignals.size,
-    executionQuotes:executionQuoteHealth(),
-    institutionalMonitor:{...institutionalHealth(),...reversalDiagnostics,enabled:liveWebsocketEnabled},
-    balance:virtualBalance,initialBalance:initialVirtualBalance,
-    maxOpenTrades,feeRate,slippageRate,scanBatchSize,liveWebsocketEnabled,
-    haltProfitEnabled,haltProfitTarget,haltLossEnabled,haltLossTarget,
-    watchlistLength:watchlist.length,hotWatchlistLength:hotWatchlist.length,
-    hotWatchlist:hotWatchlist.slice(0,8),
-    currentBatchProgress:String(currentBatchIndex)+" / "+String(watchlist.length),
-    scanCoverage:{
-      scope:"ALL_TRADING_USDM_PERPETUALS_USDT_USDC",
-      enabled:active&&isStrongFlowTradingHour(new Date(),tradingSchedule),
-      eligibleSymbols:watchlist.length,
-      universeLastUpdatedAt:lastUniverseUpdate?new Date(lastUniverseUpdate).toISOString():null,
-      mode:"HOURLY_FULL_COVERAGE",
-      rankReferenceCoverage:rankReference.size,rankFrozen,rankHour,completedHour,
-      effectiveBatchSize:nextCoverageBatch(watchlist,currentBatchIndex,Math.max(scanBatchSize,Math.ceil(watchlist.length/4))).effectiveBatchSize,
-      currentPassAttempted:scanPassAttempted.size,
-      currentPassSucceeded:scanPassSucceeded.size,
-      completedPasses:completedScanPasses,
-      lastCompletedPass:lastCompletedScanPass,
-      lastBatchAttempted,lastBatchSucceeded,
-      rateLimitBackoffUntil:Date.now()<scanBackoffUntil?new Date(scanBackoffUntil).toISOString():null
-    },
-    freeTradesCount:0,riskedTradesCount:activeTrades.length,
-    isSleeping:!isStrongFlowTradingHour(new Date(), tradingSchedule),
-    executionRiskLocked:entryBlocked(),
-    today:{...today,floatingPnl:floatingPnl(),netPnl:today.pnl+floatingPnl()},
-    strategySettings:{tradingSchedule:{...tradingSchedule},liveWebsocketEnabled,
-      timeframe:"1h closed + 3h executed taker flow + relative rank",
-      stopAtr:2.5,targetR:FLOW_TARGET_R,
-      riskFraction:ADAPTIVE_RISK_FRACTION,maxHoldMinutes:FLOW_MAX_HOLD_MS/60000,
-      maxConcurrent:STRONG_FLOW_MAX_CONCURRENT,dailyLossLimit:MAX_DAILY_LOSS}
+export function getConfig() {
+  return { 
+    virtualBalance, 
+    initialVirtualBalance, 
+    maxOpenTradesConfig, 
+    haltProfitEnabled, 
+    haltProfitTarget, 
+    haltLossEnabled, 
+    haltLossTarget, 
+    smartBtcHoldEnabled, 
+    slAtrMultiplier, 
+    geniusMode, 
+    pullbackSniperEnabled,
+    freeTradeSlotEnabled,
+    scanBatchSize,
+    feeRate,
+    slippageRate,
+    scheduleEnabled, 
+    libyaOpen1, 
+    libyaClose1, 
+    libyaOpen2, 
+    libyaClose2 
   };
 }
-export function getConfig(){return {virtualBalance,initialVirtualBalance,maxOpenTradesConfig:maxOpenTrades,
-  haltProfitEnabled,haltProfitTarget,haltLossEnabled,haltLossTarget,scanBatchSize,feeRate,slippageRate,
-  liveWebsocketEnabled,tradingSchedule:{...tradingSchedule}};}
-export function setConfig(config:any){
-  if(config&&typeof config==="object"){
-    if(Number.isFinite(config.virtualBalance)&&config.virtualBalance>0)virtualBalance=config.virtualBalance;
-    if(Number.isFinite(config.initialVirtualBalance)&&config.initialVirtualBalance>0)initialVirtualBalance=config.initialVirtualBalance;
-    updateConfig(initialVirtualBalance,maxOpenTrades,config);
-  }
+export function setConfig(config: any) {
+  if (config.virtualBalance) virtualBalance = config.virtualBalance;
+  if (config.initialVirtualBalance) initialVirtualBalance = config.initialVirtualBalance;
+  if (config.maxOpenTradesConfig) maxOpenTradesConfig = config.maxOpenTradesConfig;
+  if (config.haltProfitEnabled !== undefined) haltProfitEnabled = config.haltProfitEnabled;
+  if (config.haltProfitTarget !== undefined) haltProfitTarget = config.haltProfitTarget;
+  if (config.haltLossEnabled !== undefined) haltLossEnabled = config.haltLossEnabled;
+  if (config.haltLossTarget !== undefined) haltLossTarget = config.haltLossTarget;
+  if (config.smartBtcHoldEnabled !== undefined) smartBtcHoldEnabled = config.smartBtcHoldEnabled;
+  if (config.btcVolThresholdStr !== undefined) btcVolThresholdStr = config.btcVolThresholdStr;
+  if (config.slAtrMultiplier !== undefined) slAtrMultiplier = config.slAtrMultiplier;
+  if (config.geniusMode !== undefined) geniusMode = config.geniusMode;
+  if (config.pullbackSniperEnabled !== undefined) pullbackSniperEnabled = config.pullbackSniperEnabled;
+  if (config.freeTradeSlotEnabled !== undefined) freeTradeSlotEnabled = config.freeTradeSlotEnabled;
+  if (config.scanBatchSize !== undefined) scanBatchSize = Number(config.scanBatchSize) || 25;
+  if (config.feeRate !== undefined) feeRate = Number(config.feeRate);
+  if (config.slippageRate !== undefined) slippageRate = Number(config.slippageRate);
+  if (config.scheduleEnabled !== undefined) scheduleEnabled = config.scheduleEnabled;
+  if (config.libyaOpen1 !== undefined) libyaOpen1 = config.libyaOpen1;
+  if (config.libyaClose1 !== undefined) libyaClose1 = config.libyaClose1;
+  if (config.libyaOpen2 !== undefined) libyaOpen2 = config.libyaOpen2;
+  if (config.libyaClose2 !== undefined) libyaClose2 = config.libyaClose2;
 }
-export function updateConfig(balance:number,maxTrades:number,opts:any={}){
-  const newBalance=Number(balance),newMax=Number(maxTrades);
-  // A settings save must never silently reset the running account or rewrite its baseline.
-  if(rolling)return;
-  if(typeof opts.archiveOnUpdate==="boolean")archiveOnUpdate=opts.archiveOnUpdate;
-  if(activeTrades.length===0&&closedTrades.length===0&&runTotals.count===0&&Number.isFinite(newBalance)&&newBalance>0){
-    initialVirtualBalance=newBalance;virtualBalance=newBalance;
-  }
-  if(Number.isFinite(newMax)&&newMax>=1)maxOpenTrades=Math.max(1,Math.min(STRONG_FLOW_MAX_CONCURRENT,Math.floor(newMax)));
-  if(typeof opts.liveWebsocketEnabled==="boolean"&&liveWebsocketEnabled!==opts.liveWebsocketEnabled){
-    liveWebsocketEnabled=opts.liveWebsocketEnabled;
-    syncMarketSubscriptions();
-    addLog("Live market WebSocket decisions: "+(liveWebsocketEnabled?"ENABLED":"DISABLED"),"info");
-  }
-  if(typeof opts.haltProfitEnabled==="boolean")haltProfitEnabled=opts.haltProfitEnabled;
-  if(Number.isFinite(Number(opts.haltProfitTarget))&&Number(opts.haltProfitTarget)>0)haltProfitTarget=Number(opts.haltProfitTarget);
-  if(typeof opts.haltLossEnabled==="boolean")haltLossEnabled=opts.haltLossEnabled;
-  if(Number.isFinite(Number(opts.haltLossTarget))&&Number(opts.haltLossTarget)>0)haltLossTarget=Number(opts.haltLossTarget);
-  if(opts.scanBatchSize !== undefined && Number.isFinite(Number(opts.scanBatchSize)) && Number(opts.scanBatchSize)>=0)
-    scanBatchSize=Number(opts.scanBatchSize)<5?0:Math.max(5,Math.min(200,Math.floor(Number(opts.scanBatchSize))));
-  if(Number.isFinite(Number(opts.feeRate))&&Number(opts.feeRate)>=0&&Number(opts.feeRate)<0.01)feeRate=Number(opts.feeRate);
-  if(Number.isFinite(Number(opts.slippageRate))&&Number(opts.slippageRate)>=0&&Number(opts.slippageRate)<0.01)slippageRate=Number(opts.slippageRate);
-  if(opts.tradingSchedule !== undefined && isValidStrongFlowTradingSchedule(opts.tradingSchedule)) {
-    tradingSchedule = {...opts.tradingSchedule};
-    addLog("Entry hours updated: "+(tradingSchedule.mode==="ALWAYS"?"24/7":tradingSchedule.startLocal+"–"+tradingSchedule.endLocal+" Africa/Tripoli"),"info");
-  }
-  persistEngineSnapshot();
-}
-/** Legacy reset entry point never discards a ledger. */
-export function resetAccountState(){
-  if(activeTrades.length||!persistenceStatus().enabled)return false;
-  rolloverPending=true;persistEngineSnapshot();return true;
-}
-export function paperRolloverBusy(){return rolling;}
-export async function requestNewPaperRun(expectedRunId?:string|null){
-  if(expectedRunId!==undefined&&expectedRunId!==runId)throw Error("Paper run already changed; refresh before retry");
-  if(rolling)return {pending:true,runId};
-  if(!persistenceStatus().enabled)throw Error("Durable storage required for archive/reset");
-  rolloverPending=true;persistEngineSnapshot();
-  await completePaperRollover();
-  return {pending:rolloverPending,runId};
-}
-export async function initializePaperRun(saved:any){
-  if(!persistenceStatus().enabled)return;
-  if(!saved){
-    runId=crypto.randomUUID();runStartedAt=new Date().toISOString();runRevision=ADAPTIVE_STRATEGY_ID;runBuildId=buildId;
-    setResearchRun(runId);persistEngineSnapshot();return;
-  }
-  // Explicit one-time migration of the pre-run PAPER ledger; future builds
-  // rotate only when selected. Restarting the same build never rotates.
-  // This one-time storage-only upgrade must not reset an existing account or its
-  // cooldowns on deploy. Preserve explicit pending resets and future update policy.
-  if(runId&&!rolloverPending&&saved.storagePolicy!=="trade-ledger-only-v1"&&saved.revision===ADAPTIVE_STRATEGY_ID){
-    runBuildId=buildId;persistEngineSnapshot();return;
-  }
-  if(!runId||(archiveOnUpdate&&runBuildId!==buildId))rolloverPending=true;
-  if(!archiveOnUpdate&&!rolloverPending){runBuildId=buildId;persistEngineSnapshot();}
-  if(rolloverPending){persistEngineSnapshot();await completePaperRollover();}
-}
-async function completePaperRollover(){
-  if(!rolloverPending||rolling||scanning||protecting||activeTrades.length)return;
-  rolling=true;rolloverError=null;
-  try{
-    const old=structuredClone(engineStateSnapshot()),id=crypto.randomUUID(),at=new Date().toISOString();
-    const fresh={...old,runId:id,runStartedAt:at,runRevision:ADAPTIVE_STRATEGY_ID,runBuildId:buildId,rolloverPending:false,
-      active:true,virtualBalance:initialVirtualBalance,balance:initialVirtualBalance,activeTrades:[],closedTrades:[],logs:[],audits:[],
-      today:{count:0,wins:0,losses:0,pnl:0,sumR:0},runTotals:{count:0,wins:0,losses:0,breakeven:0,fees:0,pnl:0},
-      lastSignalTime:[],pendingSignals:[],cooldownUntil:[],
-      diagnostics:{opened:0,quoteErrors:0,scanErrors:0,depthErrors:0,openInterestErrors:0,rateLimitEvents:0,protectionCycles:0,lastProtectionAt:0,lastReason:"",reasons:{},quoteErrorReasons:{},candidatesStaged:0,candidatesConfirmed:0},
-      reversalDiagnostics:{observations:0,warnings:0,earlyExits:0,incomplete:0}};
-    const boundaries=await rotatePaperRun(old,fresh);
-    restoreEngineState({...fresh,...boundaries});evaluated15m.clear();rankReference.clear();rankBars.clear();rankHour=0;completedHour=0;rankFrozen=false;
-    addLog("Archived previous PAPER run; started "+id+" at $"+initialVirtualBalance,"success");
-    if(institutionalMonitoringEnabled)syncMarketSubscriptions();
-  }catch(e:any){rolloverError=String(e?.message||e);addLog("Archive/reset failed; old account preserved: "+rolloverError,"error");}
-  finally{rolling=false;persistEngineSnapshot();}
-}
-async function updateUniverse(){
-  if(lastUniverseUpdate && Date.now()-lastUniverseUpdate<300_000)return;
-  try {
-    // ExchangeInfo is authoritative; do not depend on ticker availability for full coverage.
-    const info=await axios.get(FAPI+"/fapi/v1/exchangeInfo",{timeout:8000});
-    if(!Array.isArray(info.data?.symbols))return;
-    const eligible=listAllUsdmPerpetuals(info.data.symbols);
-    if(!eligible.length)return;
-    const universeChanged=watchlist.length!==eligible.length || watchlist.some((s,i)=>s!==eligible[i]);
-    watchlist=eligible;
-    if(universeChanged) {
-      const allowed=new Set(eligible);for(const s of evaluated15m.keys())if(!allowed.has(s))evaluated15m.delete(s);
-      // A genuinely changed universe starts a new measurable full round.
-      // Identical refreshes leave the cursor untouched (no repeated head scans).
-      currentBatchIndex=0;
-      scanPassStartedAt=0;scanPassAttempted.clear();scanPassSucceeded.clear();
-      addLog("All Binance USD-M USDT/USDC perpetual contracts eligible: "+watchlist.length,"success");
-    }
-    lastUniverseUpdate=Date.now();
+export function setActive(val: boolean) { botActive = val; if (!val) stopFuturesWaveFeed(); addLog(`BOT ACTIVE: ${val}`); }
+export function isActive() { return botActive; }
 
-  }catch(e:any) {
-    diagnostics.scanErrors++;
-    addLog("Universe refresh unavailable; retaining previous symbols: "+(e?.message||e),"warn");
-  }
-}
-async function refreshWaveRadar(){
-  const eligible=new Set(watchlist);
-  try {
-    const ticker=await axios.get(FAPI+"/fapi/v2/ticker/price",{timeout:3500});
-    waveRadar.ingestPrices(ticker.data,eligible,Date.now());
-  }catch(e:any){
-    const status=Number(e?.response?.status);
-    if(status===429||status===418){
-      const retry=Number(e?.response?.headers?.["retry-after"]);
-      scanBackoffUntil=Math.max(scanBackoffUntil,Date.now()+(Number.isFinite(retry)&&retry>0?Math.min(300,retry):60)*1000);
-      diagnostics.rateLimitEvents++;
-    }
-  }
-  hotWatchlist=waveRadar.select(eligible,Date.now());
-}
-async function fetchClosedOneMinuteBars(symbol:string,interval:"1m"|"15m"|"1h"="1m"):Promise<StrongFlowBar[]>{
-  let r;
-  try {
-    r=await axios.get(FAPI+"/fapi/v1/klines",{params:{symbol,interval,limit:interval==="1h"?200:interval==="15m"?25:85},timeout:5000});
-  } catch (e:any) {
-    const status=Number(e?.response?.status);
-    if(status===429 || status===418) {
-      const retrySeconds=Number(e?.response?.headers?.["retry-after"]);
-      const pauseMs=(Number.isFinite(retrySeconds) && retrySeconds>0
-        ? Math.min(300,retrySeconds) : 60)*1000;
-      if(Date.now()>=scanBackoffUntil) {
-        diagnostics.rateLimitEvents++;
-        addLog("Binance rate limit; full-universe scanner pausing then retrying", "warn");
+// --- DATA FETCHING ---
+async function updateDynamicWatchlist() {
+   try {
+      const now = Date.now();
+      const needsFullUpdate = now - lastWatchlistUpdate >= 2 * 60 * 60 * 1000 || WATCHLIST.length < 20;
+      const needsHotUpdate = now - lastHotWatchlistUpdate >= 60 * 1000 || HOT_WATCHLIST.length < 5;
+
+      if (!needsFullUpdate && !needsHotUpdate) {
+         return;
       }
-      scanBackoffUntil=Math.max(scanBackoffUntil,Date.now()+pauseMs);
-    }
-    throw e;
-  }
-  if(!Array.isArray(r.data))return [];
-  const bars:StrongFlowBar[]=r.data.map((k:any)=>({
-    openTime:Number(k[0]),closeTime:Number(k[6]),open:Number(k[1]),high:Number(k[2]),
-    low:Number(k[3]),close:Number(k[4]),quoteVolume:Number(k[7]),takerBuyQuote:Number(k[10])
-  }));
-  // Binance includes a still-forming final candle: using it suppresses valid closed-bar signals.
-  return closedCandles(bars);
-}
-/** Single active entry engine. Live book/OI are monitored independently, not used as untested vetoes. */
-async function executeFlowSignal(symbol:string,signal:FlowSignal,bars:StrongFlowBar[]){
-  if(entryBlocked()||hasUnderlyingOpen(symbol)||lastSignalTime.get(symbol)===signal.signalCloseTime||Date.now()-signal.signalCloseTime>FLOW_VALID_MS)return;
-  let quote;
-  try{quote=await fetchExecutionQuote(symbol,3000);}
-  catch(e:any){diagnostics.quoteErrors++;audit(symbol,signal.side,"FLOW_QUOTE_UNAVAILABLE",false);return;}
-  if(!validQuote(quote)||Date.now()-quote.time>3000||Date.now()-signal.signalCloseTime>FLOW_VALID_MS){audit(symbol,signal.side,"FLOW_QUOTE_STALE",false);return;}
-  const sign=signal.side==="LONG"?1:-1,raw=sign===1?quote.ask:quote.bid;
-  const entry=raw*(1+sign*slippageRate),dist=signal.atr14*signal.stopAtr,spread=(quote.ask-quote.bid)/((quote.ask+quote.bid)/2);
-  const gate=flowCostGate(raw,dist,spread,feeRate,slippageRate);
-  archive("entry_decision_inputs",symbol,{signal,quote,feeRate,slippageRate,spread,decision:gate?"FLOW_COST_PASS":"FLOW_COST_REJECTED",institutionalShadow:institutionalSnapshot(symbol)});
-  if(!gate){audit(symbol,signal.side,"FLOW_COST_OR_RISK",false);return;}
-  if(entryBlocked()||hasUnderlyingOpen(symbol))return;
-  const {stop,target,targetR}=flowExitPlan(entry,dist,signal.side);
-  if(!(stop>0&&target>0))return;
-  const dollars=Math.min(virtualBalance*ADAPTIVE_RISK_FRACTION,dailyRiskRemaining());
-  if(dollars<initialVirtualBalance*.003){audit(symbol,signal.side,"INSUFFICIENT_RISK_BUDGET",false);return;}
-  const pos=Math.min(dollars/(dist+entry*2*(feeRate+slippageRate)),virtualBalance*1.5/entry);
-  if(!(pos>0&&Number.isFinite(pos))){audit(symbol,signal.side,"RISK_BUDGET",false);return;}
-  const t:any={symbol,paperRunId:runId,direction:signal.side,entry,sl:stop,initialSlDist:dist,
-    tp1:target,tp2:target,tp3:target,pos,initialPos:pos,part_a:1,part_b:0,part_c:0,a_closed:false,b_closed:false,c_closed:false,
-    be_done:false,micro_banked:false,peak_r:0,pnl:0,realizedPnl:0,totalFees:0,
-    entryTime:new Date().toISOString(),entrySignalTime:signal.signalCloseTime,entryTiming:extractEntryTiming(),
-    marketRegimeContext:{...extractMarketRegimeContext({rvol:signal.rvol,atr14:signal.atr14,atr20:signal.atr14}),strategy_regime:signal.regime},
-    strategyRevision:FLOW_REVISION,executionMode:"PAPER",timeframe:"1h",phase:signal.phase,signalEvidence:{...signal.evidence,flow3h:signal.flow3h,flowRank:signal.flowRank,ema12:signal.ema12},
-    setupType:signal.setupType,setupLabel:"FLOW_PRICE_DIVERGENCE_B",grade:"FLOW_PRICE_DIVERGENCE",marketRegime:signal.regime,maxHoldMs:FLOW_MAX_HOLD_MS,targetR,
-    atr:signal.atr14,highestPrice:entry,lowestPrice:entry,currentPrice:entry,candlesBeforeEntry:formatCandles(bars,40),
-    priceData:{rvol:signal.rvol,atr14:signal.atr14,delta:signal.delta,flow3h:signal.flow3h,flowRank:signal.flowRank,bookSpread:spread},
-    whaleData:{scenario:"FLOW_PRICE_DIVERGENCE_B"},reasoning:{flow:{state:"CLOSED_1H_TAKER_FLOW"},timingGate:{state:"FLOW_DIRECT_ENTRY"}},
-    entryFeeRate:feeRate,entrySlippageRate:slippageRate};
-  activeTrades.push(t);lastSignalTime.set(symbol,signal.signalCloseTime);
-  if(institutionalMonitoringEnabled)syncMarketSubscriptions();
-  diagnostics.opened++;registerTradeForDirectionTracking(t);audit(symbol,signal.side,"FLOW_DIVERGENCE_OPEN",true);
-  addLog("PAPER FLOW "+signal.side+" "+symbol+" opened at "+entry+"; target 1.2R","success");
-  archive("paper_trade_open",symbol,{trade:{...t},feeRate,slippageRate,accountBalance:virtualBalance,sourceSignalTime:signal.signalCloseTime},tradeArchiveId(t),Date.parse(t.entryTime));
-  persistEngineSnapshot();
-}
-/** A resolved candidate must not swallow a DIFFERENT fresh closed-minute
- * signal. Every new candidate still waits for independent next-minute evidence.
- */
-export function mayStageFollowupSignal(previousCloseMs:number|null,nextCloseMs:number|null,stillPending:boolean){
-  return nextCloseMs!==null && Number.isFinite(nextCloseMs) && !stillPending &&
-    (previousCloseMs===null || nextCloseMs>previousCloseMs);
-}
-async function scanEntries(){
-  if(!active||rolloverPending||rolling||scanning||Date.now()<scanBackoffUntil||!isStrongFlowTradingHour(new Date(),tradingSchedule))return;
-  const hour=closedHour(Date.now());
-  if(Date.now()-hour>FLOW_VALID_MS||completedHour===hour)return;
-  scanning=true;
-  try{
-    resetDailyStatsIfNeeded();await updateUniverse();
-    if(rankHour!==hour){rankHour=hour;rankFrozen=false;rankReference.clear();rankBars.clear();currentBatchIndex=0;scanPassStartedAt=Date.now();scanPassAttempted.clear();scanPassSucceeded.clear();}
-    // Reference cohort is the actual research universe. Missing symbols are not imputed.
-    const refs=rankFrozen?[]:FLOW_REFERENCE_SYMBOLS.filter(x=>watchlist.includes(x)&&!rankReference.has(x));
-    for(let i=0;i<refs.length;i+=SCAN_CONCURRENCY){
-      if(Date.now()-hour>FLOW_VALID_MS||Date.now()<scanBackoffUntil)return;
-      await Promise.allSettled(refs.slice(i,i+SCAN_CONCURRENCY).map(async symbol=>{
-        const bars=await fetchClosedOneMinuteBars(symbol,"1h"),ret=return3h(bars,hour);
-        if(ret!==null){rankReference.set(symbol,ret);rankBars.set(symbol,bars);}
-      }));
-    }
-    if(rankReference.size<30){audit("MARKET","NONE","FLOW_REFERENCE_INCOMPLETE",false);return;}
-    rankFrozen=true;
-    const batch=nextCoverageBatch(watchlist,currentBatchIndex,Math.max(scanBatchSize,Math.ceil(watchlist.length/4)));
-    if(!batch.symbols.length)return;
-    let attempted=0,succeeded=0,complete=true;
-    for(let i=0;i<batch.symbols.length;i+=SCAN_CONCURRENCY){
-      if(!active||Date.now()-hour>FLOW_VALID_MS||Date.now()<scanBackoffUntil||!isStrongFlowTradingHour(new Date(),tradingSchedule)){complete=false;break;}
-      const group=batch.symbols.slice(i,i+SCAN_CONCURRENCY);
-      const results=await Promise.allSettled(group.map(async symbol=>{
-        if(!flowEligible(symbol))return {symbol,bars:[] as StrongFlowBar[],excluded:true};
-        return {symbol,bars:rankBars.get(symbol)||await fetchClosedOneMinuteBars(symbol,"1h"),excluded:false};
-      }));
-      for(let j=0;j<results.length;j++){
-        const symbol=group[j],result=results[j];attempted++;scanPassAttempted.add(symbol);
-        if(result.status==="rejected"){diagnostics.scanErrors++;continue;}
-        const {bars,excluded}=result.value;
-        if(excluded){audit(symbol,"NONE","FLOW_NON_CRYPTO_EXCLUDED",false);continue;}
-        const ret=return3h(bars,hour);if(ret===null)continue;
-        succeeded++;scanPassSucceeded.add(symbol);
-        if(evaluated15m.get(symbol)===hour)continue;
-        evaluated15m.set(symbol,hour);
-        const rank=relativeRank(symbol,ret,rankReference);if(rank===null)continue;
-        const signal=evaluateFlowDivergence(bars,rank);
-        if(signal){diagnostics.candidatesStaged++;archive("signal_candidate",symbol,{signal,bars:bars.slice(-26),referenceCoverage:rankReference.size,stage:"FLOW_CLOSED_1H",outOfResearchUniverse:!FLOW_REFERENCE_SYMBOLS.includes(symbol)},undefined,signal.signalCloseTime);
-          diagnostics.candidatesConfirmed++;await executeFlowSignal(symbol,signal,bars);}
+
+      const [res, exchangeInfo] = await Promise.all([
+         axios.get(`${BINANCE_FAPI}/fapi/v1/ticker/24hr`, { timeout: 8000 }),
+         axios.get(`${BINANCE_FAPI}/fapi/v1/exchangeInfo`, { timeout: 8000 })
+      ]);
+      if (!Array.isArray(res.data) || res.data.length === 0 || !Array.isArray(exchangeInfo.data?.symbols)) return;
+      const activeUsdtPerpetuals = new Set(
+         exchangeInfo.data.symbols
+            .filter((item: any) => item.contractType === "PERPETUAL" && item.quoteAsset === "USDT" && item.status === "TRADING")
+            .map((item: any) => item.symbol)
+      );
+      // Continuous aggTrade streams watch the entire active USDT-M perpetual universe between REST scan cycles.
+      startFuturesWaveFeed(Array.from(activeUsdtPerpetuals));
+      
+      const excludedBases = [
+         'USDC', 'BUSD', 'TUSD', 'FDUSD', 'USDD', 'PYUSD', 'DAI', 'USDP', 'TRUE', 'EUR', 'GBP', 'AEUR', 'PAXG', 'XAUT',
+         'AMZN', 'AAPL', 'TSLA', 'GOOGL', 'GOOG', 'MSFT', 'NVDA', 'META', 'NFLX', 'BABA', 'COIN', 'MSTR',
+         'EWY', 'MINIMAX', 'SAMSUNG', 'AVGO', 'INTC', 'COPPER', 'KORU', 'XAG', 'NATGAS', 'BZ', 'DRAM'
+      ];
+      
+      const validTickers = res.data.filter((s: any) => {
+         if (!s.symbol || !activeUsdtPerpetuals.has(s.symbol)) return false;
+         const base = s.symbol.replace('USDT', '');
+         if (excludedBases.includes(base)) return false;
+         const quoteVol = parseFloat(s.quoteVolume) || 0;
+         return quoteVol > 0; // Keep the complete active USDT perpetual universe; execution liquidity is validated separately.
+      });
+
+      // 1. Dynamic Fast Momentum Queue (HOT_WATCHLIST)
+      if (needsHotUpdate) {
+         // Priority queue contains only contracts already showing abnormal movement.
+         // Do not spend the fast lane repeatedly scanning quiet majors by default.
+         const activeMovers = [...validTickers]
+            .filter((s: any) => {
+               const move = Math.abs(parseFloat(s.priceChangePercent) || 0);
+               const quoteVol = parseFloat(s.quoteVolume) || 0;
+               return move >= 1.0 && quoteVol >= 1_000_000;
+            })
+            .sort((a: any, b: any) => {
+               const moveA = Math.abs(parseFloat(a.priceChangePercent) || 0);
+               const moveB = Math.abs(parseFloat(b.priceChangePercent) || 0);
+               return moveB - moveA;
+            })
+            .map((s: any) => s.symbol);
+
+         const activeHot = Array.from(new Set(activeMovers)).slice(0, 20);
+         HOT_WATCHLIST = activeHot;
+         lastHotWatchlistUpdate = now;
       }
-    }
-    lastBatchAttempted=attempted;lastBatchSucceeded=succeeded;
-    if(complete){currentBatchIndex=batch.nextIndex;if(batch.completedPass){completedHour=hour;completedScanPasses++;lastCompletedScanPass={time:new Date().toISOString(),durationMs:Date.now()-scanPassStartedAt,attempted:scanPassAttempted.size,succeeded:scanPassSucceeded.size,failed:scanPassAttempted.size-scanPassSucceeded.size,universeSize:watchlist.length};}}
-  }catch(e:any){diagnostics.scanErrors++;addLog("Flow scan error: "+String(e?.message||e),"warn");}
-  finally{scanning=false;persistEngineSnapshot();}
+
+      // 2. Full WATCHLIST (Broader Liquid Universe)
+      if (needsFullUpdate) {
+         const sortedByVol = [...validTickers]
+            .sort((a: any, b: any) => parseFloat(b.quoteVolume) - parseFloat(a.quoteVolume))
+            .map((s: any) => s.symbol);
+
+         if (sortedByVol.length > 0) {
+            WATCHLIST = sortedByVol;
+            lastWatchlistUpdate = now;
+            currentBatchIndex = 0;
+            addLog(`✅ تم تحديث قوائم العملات: ${HOT_WATCHLIST.length} عملة بالقائمة الساخنة الفورية (HOT) و ${WATCHLIST.length} عملة بالقائمة الموسعة.`, "success");
+         }
+      }
+   } catch (e: any) {
+      console.warn(`Watchlist update notice: ${e.message}`);
+   }
 }
 
-function closeFull(t:any,reason:string){
-  if(!activeTrades.includes(t)||t.exitTime)return;
-  const sign=t.direction==="LONG"?1:-1,price=t.currentPrice;
-  if(!(Number.isFinite(price)&&price>0))return;
-  const executionPrice=price*(1-sign*(t.entrySlippageRate??slippageRate));
-  const gross=sign*(executionPrice-t.entry)*t.pos;
-  const fees=(t.entry+executionPrice)*t.pos*(t.entryFeeRate??feeRate);
-  const pnl=gross-fees;
-  t.realizedPnl=(t.realizedPnl||0)+pnl;
-  t.totalFees=(t.totalFees||0)+fees;
-  virtualBalance+=pnl;t.finalPnl=t.realizedPnl;t.pnl=t.finalPnl;
-  t.exitTime=new Date().toISOString();t.exitReason=reason;t.pos=0;
-  activeTrades.splice(activeTrades.indexOf(t),1);
-  if(institutionalMonitoringEnabled)syncMarketSubscriptions();
-  closedTrades.unshift(t);if(closedTrades.length>MAX_DASHBOARD_TRADES)closedTrades.length=MAX_DASHBOARD_TRADES;
-  today.count++;today.pnl+=t.finalPnl;
-  runTotals.count++;runTotals.pnl+=t.finalPnl;runTotals.fees+=Number(t.totalFees)||0;
-  if(t.finalPnl>0)runTotals.wins++;else if(t.finalPnl<0)runTotals.losses++;else runTotals.breakeven++;
-  if(t.finalPnl>0.15)today.wins++;
-  if(t.finalPnl< -0.15)today.losses++;
-  today.sumR+=t.profitR||0;
-  setSymbolCooldown(t.symbol,t.finalPnl>0);
-  logTradeDecision(t,{exitPrice:price,exitReason:reason,finalPnl:t.finalPnl,fees:t.totalFees});
-  addLog(t.symbol+" "+reason+" net $"+t.finalPnl.toFixed(2),t.finalPnl>=0?"success":"warn");
-  archive("paper_trade_close",t.symbol,{trade:{...t},reason,exitMarketPrice:price,
-    executionPrice,gross,fees,netPnl:pnl,feeRate,slippageRate,
-    accountBalanceAfter:virtualBalance},tradeArchiveId(t),Date.parse(t.exitTime));
-  persistEngineSnapshot();
+// --- CACHING & REST OPTIMIZATIONS ---
+interface CacheEntry {
+   data: any;
+   expiresAt: number;
 }
-/** Regime-specific target + monotonic ATR/R profit protection + bounded time exit. */
-export function protectTradeAtPrice(t:any,price:number,quoteTime=Date.now()){
-  const now=Date.now();
-  if(!Number.isFinite(quoteTime)||quoteTime>now+1000||now-quoteTime>5000||quoteTime<(t.lastQuoteTime||0))return;
-  if(!activeTrades.includes(t)||t.exitTime||!(t.pos>0)||!(t.initialSlDist>0))return;
-  if(!(Number.isFinite(price)&&price>0))return;
-  t.lastQuoteTime=quoteTime;
-  const stopBefore=t.sl,peakBefore=t.peak_r;
-  const stopped=markTrade(t,price,t.entryFeeRate??feeRate,t.entrySlippageRate??slippageRate);
-  archive("price_quote",t.symbol,{receivedAt:now,quoteTime,price,
-    quoteSide:t.direction==="LONG"?"BID":"ASK",
-    stopBefore,peakBefore,markStopped:stopped,
-    postMark:{sl:t.sl,peakR:t.peak_r,profitR:t.profitR,pnl:t.pnl},
-    feeRate,slippageRate},tradeArchiveId(t),quoteTime);
-  updateDirectionTracking(t.symbol,price);
-  logTradeJourneySnapshot(t,price,t.pnl);
-  if(stopped){
-    const isProtected=t.direction==="LONG"?t.sl>t.entry:t.sl<t.entry;
-    closeFull(t,isProtected?"ADAPTIVE Protected Stop":"ADAPTIVE Stop Loss");
-    return;
-  }
-  if(t.strategyRevision!==FLOW_REVISION&&t.strategyRevision!==FLEX_REVISION&&t.strategyRevision!==DIRECTION_REVISION){
-  const candidate=adaptiveStopCandidate(t.direction,t.entry,t.initialSlDist,t.peak_r||0,t.setupType);
-  if(candidate!==null)tightenStop(t,candidate);
-  // Apply new regime-specific trailing floors ONLY to V4 paper positions.
-  // Trades restored from V3 keep their historical protection unchanged.
-  if(t.strategyRevision===BIDIRECTIONAL_REVISION){
-    const regimeStop=bidirectionalProfitStop(t.direction,t.setupType,t.entry,
-      t.initialSlDist,t.peak_r||0);
-    if(regimeStop!==null)tightenStop(t,regimeStop);
-  }
-  // Cost-aware +1R profit lock only tightens, preserving the stronger trailing
-  // floor at +1.75R and above and the entire original target mechanism.
-  const costStop=costAwareProfitLock(t.direction,t.entry,t.initialSlDist,
-    t.peak_r||0,feeRate,slippageRate,t.setupType);
-  if(costStop!==null)tightenStop(t,costStop);
-  }
-  const sign=t.direction==="LONG"?1:-1;
-  if(sign*(price-t.sl)<=0){closeFull(t,"ADAPTIVE Protected Stop");return;}
-  if(sign*(price-t.entry)>=(t.targetR||3.5)*t.initialSlDist){
-    closeFull(t,"ADAPTIVE Regime Target");return;
-  }
-  if(now-new Date(t.entryTime).getTime()>=(t.maxHoldMs||180*60_000)){
-    closeFull(t,"ADAPTIVE Time Exit");
-  }
+const klineCache = new Map<string, CacheEntry>();
+const fundingCache = new Map<string, CacheEntry>();
+const oiCache = new Map<string, CacheEntry>();
+const aggTradeCache = new Map<string, CacheEntry>();
+const depthCache = new Map<string, CacheEntry>();
+const priorDepthBySymbol = new Map<string, { bidNotional: number; askNotional: number; observedAt: number }>();
+
+function oi0Safe(data: any[]) { return Number(data?.[0]?.sumOpenInterest); }
+
+function getCached<T>(cache: Map<string, CacheEntry>, key: string): T | null {
+   const entry = cache.get(key);
+   if (!entry) return null;
+   if (Date.now() > entry.expiresAt) {
+      cache.delete(key);
+      return null;
+   }
+   return entry.data as T;
 }
-export async function runProtectionCycle(){
-  if(rolling||protecting||activeTrades.length===0)return;
-  protecting=true;
-  try{
-    await Promise.allSettled([...activeTrades].map(async t=>{
-      try{
-        const q=await fetchExecutionQuote(t.symbol,5000);
-        protectTradeAtPrice(t,t.direction==="LONG"?q.bid:q.ask,q.time);
-        if(!t.exitTime && institutionalMonitoringEnabled){
-          // REST context remains available when user turns WS OFF.
-          await refreshInstitutionalEvidence(t.symbol,Date.now(),liveWebsocketEnabled);
-          const now=Date.now();
-          const newMinute=now-(t.lastFlowCheckAt||0)>=60_000;
-          if(newMinute){
-            t.lastFlowCheckAt=now;
-            try{
-              t.reversalBars=await fetchClosedOneMinuteBars(t.symbol);
-              archive("closed_bars",t.symbol,{bars:t.reversalBars,
-                receivedAt:Date.now(),purpose:"POSITION_REVERSAL_EVALUATION",
-                source:"BINANCE_USDM_FAPI_V1_KLINES_1M_CLOSED"},
-                tradeArchiveId(t),t.reversalBars.at(-1)?.closeTime);
-            }
-            catch(e:any){
-              diagnostics.scanErrors++;
-              if(diagnostics.scanErrors%20===1)
-                addLog("Institutional 1m candles unavailable: "+String(e?.message||e).slice(0,110),"warn");
-            }
-          }
-          // With WS on, reassess fresh aggregate tape at most every 10s using
-          // cached fully closed minute candles; no additional REST kline flood.
-          // With WS off, preserve prior once/minute reversal semantics.
-          if(t.reversalBars?.length>=5 &&
-             (liveWebsocketEnabled?now-(t.lastMarketDecisionAt||0)>=10_000:newMinute)){
-            t.lastMarketDecisionAt=now;
-            const context=institutionalSnapshot(t.symbol,now);
-            const decisionContext=liveWebsocketEnabled?context:{...context,agg:null};
-            const warning=evaluateReversal(t.direction,t.reversalBars,decisionContext,{
-              entry:t.entry,initialSlDist:t.initialSlDist,price:t.currentPrice,
-              peakR:t.peak_r||0,entryMs:new Date(t.entryTime).getTime()
-            },now);
-            archive("reversal_evaluation",t.symbol,{
-              observedAt:now,direction:t.direction,entry:t.entry,
-              stop:t.sl,initialStopDistance:t.initialSlDist,
-              price:t.currentPrice,peakR:t.peak_r,profitR:t.profitR,
-              closedBars:t.reversalBars,context:decisionContext,
-              warning,feeRate,slippageRate,liveWebsocketEnabled
-            },tradeArchiveId(t),now);
-            t.latestInstitutionalWarning=warning;
-            t.institutionalContext={
-              timestamp:new Date(now).toISOString(),liveAgg:context.agg,
-              book:context.book,openInterest:context.oi,takerRatio:context.taker,
-              topTraders:context.topTraders,liquidations:context.liquidations,
-              liveWebsocketEnabled
-            };
-            reversalDiagnostics.observations++;
-            if(warning.decision==="INSUFFICIENT_DATA")reversalDiagnostics.incomplete++;
-            if(warning.decision==="WATCH")reversalDiagnostics.warnings++;
-            if(now-(t.lastInstitutionalLogAt||0)>=30000 || warning.decision==="EXIT"){
-              t.lastInstitutionalLogAt=now;
-              logInstitutionalEvidence({timestamp:new Date(now).toISOString(),
-                trade_id:t.symbol+"_"+new Date(t.entryTime).getTime(),symbol:t.symbol,
-                side:t.direction,price:t.currentPrice,profitR:t.profitR,peakR:t.peak_r,
-                market:t.institutionalContext,warning});
-            }
-            if(warning.decision==="EXIT" && !t.exitTime && t.strategyRevision!==FLOW_REVISION && t.strategyRevision!==FLEX_REVISION && t.strategyRevision!==DIRECTION_REVISION){
-              reversalDiagnostics.earlyExits++;
-              closeFull(t,"ADAPTIVE Confirmed Institutional Reversal");
-            }
-          }
-        }
-      }catch(e:any){
-        diagnostics.quoteErrors++;
-        const reason=String(e?.message||"QUOTE_UNAVAILABLE").slice(0,160);
-        diagnostics.quoteErrorReasons[reason]=(diagnostics.quoteErrorReasons[reason]||0)+1;
-        if(diagnostics.quoteErrors===1 || diagnostics.quoteErrors%50===0)
-          addLog("Quote failures "+diagnostics.quoteErrors+"; sample="+reason,"warn");
+
+function setCached(cache: Map<string, CacheEntry>, key: string, data: any, ttlMs: number) {
+   // Limit cache size to prevent memory bloat
+   if (cache.size > 800) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey) cache.delete(oldestKey);
+   }
+   cache.set(key, { data, expiresAt: Date.now() + ttlMs });
+}
+
+async function fetchKl(symbol: string, interval: string, limit: number) {
+   const cacheKey = `${symbol}:${interval}:${limit}`;
+   const cached = getCached<any[]>(klineCache, cacheKey);
+   if (cached) return cached;
+
+   // TTL based on timeframe: 4h cached for 60s, 15m for 20s, 5m for 10s
+   let ttl = 10000;
+   if (interval === "4h") ttl = 60000;
+   else if (interval === "15m") ttl = 20000;
+   else if (interval === "5m") ttl = 10000;
+
+   const res = await axios.get(`${BINANCE_FAPI}/fapi/v1/klines`, {
+      params: { symbol, interval, limit },
+      timeout: 5000
+   });
+   const parsed = res.data.map((k: any) => ({
+      openTime: k[0],
+      open: parseFloat(k[1]),
+      high: parseFloat(k[2]),
+      low: parseFloat(k[3]),
+      close: parseFloat(k[4]),
+      volume: parseFloat(k[5]),
+      quoteVolume: parseFloat(k[7]),
+      closeTime: k[6],
+      takerBuy: parseFloat(k[9]),
+      takerSell: parseFloat(k[5]) - parseFloat(k[9]) // volume - taker buy = taker sell
+   }));
+
+   setCached(klineCache, cacheKey, parsed, ttl);
+   return parsed;
+}
+
+async function fetchFunding(symbol: string) {
+   const cached = getCached<number>(fundingCache, symbol);
+   if (cached !== null) return cached;
+
+   const res = await axios.get(`${BINANCE_FAPI}/fapi/v1/premiumIndex`, { params: { symbol }, timeout: 5000 });
+   const rate = parseFloat(res.data.lastFundingRate);
+   // Funding rates update every 8 hours, caching for 60 seconds is extremely safe
+   setCached(fundingCache, symbol, rate, 60000);
+   return rate;
+}
+
+async function fetchOI(symbol: string, period: string, limit: number = 5) {
+   const cacheKey = `${symbol}:${period}:${limit}`;
+   const cached = getCached<any[]>(oiCache, cacheKey);
+   if (cached) return cached;
+
+   try {
+       const res = await axios.get(`${BINANCE_FAPI}/futures/data/openInterestHist`, {
+         params: { symbol, period, limit }, timeout: 5000
+       });
+       // Open interest data updates periodically; caching for 30s significantly reduces load
+       setCached(oiCache, cacheKey, res.data, 30000);
+       return res.data;
+   } catch { return []; }
+}
+
+async function fetchFuturesAggressorFlow(symbol: string) {
+   const liveFlow = getFuturesTapeFlow(symbol);
+   // Prefer the in-memory tape only after it has a meaningful 5m history; otherwise REST backfills recent prints.
+   if (liveFlow && liveFlow.trades5m >= 10) return liveFlow;
+   const key = `futures:${symbol}`;
+   const cached = getCached<any>(aggTradeCache, key);
+   if (cached) return cached;
+   const res = await axios.get(`${BINANCE_FAPI}/fapi/v1/aggTrades`, {
+      params: { symbol, limit: 1000 }, timeout: 5000
+   });
+   if (!Array.isArray(res.data) || res.data.length === 0) throw new Error("No Futures aggregate trades");
+   const now = Date.now();
+   const parsed = res.data.map((trade: any) => ({
+      at: Number(trade.T), quote: Number(trade.p) * Number(trade.q), price: Number(trade.p), buyerIsMaker: trade.m === true
+   })).filter((trade: any) => Number.isFinite(trade.at) && Number.isFinite(trade.quote) && trade.quote > 0 && Number.isFinite(trade.price) && trade.price > 0 && trade.at <= now + 2_000);
+   const windowFlow = (ms: number) => {
+      const rows = parsed.filter((trade: any) => trade.at >= now - ms);
+      return {
+         buy: rows.filter((trade: any) => !trade.buyerIsMaker).reduce((sum: number, trade: any) => sum + trade.quote, 0),
+         sell: rows.filter((trade: any) => trade.buyerIsMaker).reduce((sum: number, trade: any) => sum + trade.quote, 0),
+         trades: rows.length,
+         priceChangePct: rows.length >= 2 && rows[0].price > 0 ? (rows[rows.length - 1].price - rows[0].price) / rows[0].price : null
+      };
+   };
+   const w30 = windowFlow(30_000), w5 = windowFlow(5_000), w1m = windowFlow(60_000), w5m = windowFlow(300_000);
+   const latestTradeTime = parsed.reduce((latest: number, trade: any) => Math.max(latest, trade.at), 0);
+   if (!latestTradeTime || now - latestTradeTime > 30_000 || w30.trades < 5) {
+      throw new Error("Insufficient fresh Futures aggressor trades in the last 30 seconds");
+   }
+   const flow = {
+      buyQuote: w30.buy, sellQuote: w30.sell, tradeCount: w30.trades, observedAt: latestTradeTime,
+      buyQuote5s: w5.buy, sellQuote5s: w5.sell, trades5s: w5.trades,
+      buyQuote30s: w30.buy, sellQuote30s: w30.sell, trades30s: w30.trades,
+      buyQuote1m: w1m.buy, sellQuote1m: w1m.sell, trades1m: w1m.trades,
+      buyQuote5m: w5m.buy, sellQuote5m: w5m.sell, trades5m: w5m.trades,
+      priceChange30sPct: w30.priceChangePct, priceChange1mPct: w1m.priceChangePct, priceChange5mPct: w5m.priceChangePct,
+      source: "BINANCE_AGG_TRADES" as const
+   };
+   setCached(aggTradeCache, key, flow, 2_000);
+   return flow;
+}
+
+async function fetchOrderBookEvidence(symbol: string) {
+   const cached = getCached<any>(depthCache, symbol);
+   if (cached) return cached;
+   const res = await axios.get(`${BINANCE_FAPI}/fapi/v1/depth`, { params: { symbol, limit: 20 }, timeout: 5000 });
+   const bids = Array.isArray(res.data?.bids) ? res.data.bids : [];
+   const asks = Array.isArray(res.data?.asks) ? res.data.asks : [];
+   if (!bids.length || !asks.length) throw new Error("Order book unavailable");
+   const bidNotional = bids.reduce((sum: number, level: any[]) => sum + Number(level[0]) * Number(level[1]), 0);
+   const askNotional = asks.reduce((sum: number, level: any[]) => sum + Number(level[0]) * Number(level[1]), 0);
+   const bestBid = Number(bids[0][0]);
+   const bestAsk = Number(asks[0][0]);
+   if (![bidNotional, askNotional, bestBid, bestAsk].every(Number.isFinite) || bestBid <= 0 || bestAsk < bestBid) {
+      throw new Error("Malformed order book");
+   }
+   const mid = (bestBid + bestAsk) / 2;
+   const observedAt = Date.now();
+   const previous = priorDepthBySymbol.get(symbol);
+   const sampleFresh = previous && observedAt - previous.observedAt <= 60_000;
+   const bidDepthChangePct = sampleFresh ? ((bidNotional - previous.bidNotional) / Math.max(previous.bidNotional, 1)) * 100 : null;
+   const askDepthChangePct = sampleFresh ? ((askNotional - previous.askNotional) / Math.max(previous.askNotional, 1)) * 100 : null;
+   priorDepthBySymbol.set(symbol, { bidNotional, askNotional, observedAt });
+   const book = {
+      bidNotional, askNotional, bidDepthChangePct, askDepthChangePct,
+      spreadBps: ((bestAsk - bestBid) / mid) * 10000,
+      observedAt,
+      source: "BINANCE_DEPTH" as const
+   };
+   setCached(depthCache, symbol, book, 2000);
+   return book;
+}
+
+// --- SEC 1: MARKET CONTEXT (BTC) ---
+async function getContext() {
+   const btc4h = await fetchKl("BTCUSDT", "4h", 210);
+   const btc15m = await fetchKl("BTCUSDT", "15m", 30);
+   
+   if (btc4h.length < 200 || btc15m.length < 20) {
+      throw new Error("Insufficient BTC context");
+   }
+
+   const closes4h = btc4h.map((c: any) => c.close);
+   const ema50 = calcEMA(closes4h, 50).pop() || 0;
+   const ema200 = calcEMA(closes4h, 200).pop() || 0;
+   
+   const price = closes4h[closes4h.length - 1];
+   const c0 = btc4h[btc4h.length - 1];
+   const c3 = btc4h[btc4h.length - 4];
+   const hh_hl = c0.high > c3.high && c0.low > c3.low;
+   const lh_ll = c0.high < c3.high && c0.low < c3.low;
+
+   const c15_0 = btc15m[btc15m.length - 1];
+   const c15_3 = btc15m[btc15m.length - 4];
+   const btc_15m_chg = (c15_0.close - c15_3.close) / c15_3.close;
+   
+   const vols15m = btc15m.slice(-20).map((k: any) => k.volume);
+   const avgVol15m = vols15m.reduce((a: number, b: number) => a + b, 0) / 20;
+   const rvol = c15_0.volume / (avgVol15m || 1);
+   
+   const volThreshold = Number(btcVolThresholdStr) / 100;
+   const isExtremeVol = Math.abs(btc_15m_chg) > volThreshold && rvol > 2.5;
+
+   // Analyze BTC 15m candle structure to distinguish directional dump/pump from erratic 2-way whipsaw
+   const btc_body = Math.abs(c15_0.close - c15_0.open);
+   const btc_range = c15_0.high - c15_0.low;
+   const upperWick = c15_0.high - Math.max(c15_0.open, c15_0.close);
+   const lowerWick = Math.min(c15_0.open, c15_0.close) - c15_0.low;
+   const upperWickRatio = btc_range > 0 ? upperWick / btc_range : 0;
+   const lowerWickRatio = btc_range > 0 ? lowerWick / btc_range : 0;
+
+   // Directional Dump: BTC is plunging with significant negative change and volume expansion (Prime SHORT regime!)
+   // Does NOT block dump if there is an intraday lower wick during a violent cascade!
+   const btc_dump = btc_15m_chg < -volThreshold || (btc_15m_chg < -(volThreshold * 0.75) && c15_0.close < c15_0.open);
+
+   // Directional Pump: BTC is exploding upward with significant positive change and volume expansion (Prime LONG regime!)
+   const btc_pump = btc_15m_chg > volThreshold || (btc_15m_chg > (volThreshold * 0.75) && c15_0.close > c15_0.open);
+
+   // True erratic whipsaw: high volatility but indecisive net direction with large opposing 2-way wicks on both sides
+   const btc_whipsaw = isExtremeVol && !btc_dump && !btc_pump && upperWickRatio > 0.30 && lowerWickRatio > 0.30;
+
+   // Calculate 24h momentum for BTC to distinguish between true trends and sideways consolidation:
+   const c4h_start = btc4h[Math.max(0, btc4h.length - 6)]; // 24h ago (6 * 4h candles)
+   const btc_24h_chg = c4h_start ? (price - c4h_start.close) / c4h_start.close : 0;
+
+   let regime = "NEUTRAL_CONSOLIDATION";
+
+   if (btc_dump) {
+      regime = "BEAR_STRONG";
+   } else if (btc_pump) {
+      regime = "BULL_STRONG";
+   } else if (Math.abs(btc_24h_chg) <= 0.010 && Math.abs(btc_15m_chg) <= 0.008) {
+      regime = "NEUTRAL_CONSOLIDATION";
+   } else if (price > ema50 && ema50 > ema200 && hh_hl && btc_24h_chg > 0.012) {
+      regime = "BULL_STRONG";
+   } else if (price > ema50 && ema50 > ema200) {
+      regime = "BULL_WEAK";
+   } else if (price > ema200 && btc_24h_chg > 0.010) {
+      regime = "BULL_WEAK";
+   } else if (price < ema50 && ema50 < ema200 && lh_ll && btc_24h_chg < -0.012) {
+      regime = "BEAR_STRONG";
+   } else if (price < ema50 && ema50 < ema200 && btc_24h_chg < -0.008) {
+      regime = "BEAR_WEAK";
+   } else if (price < ema200 && btc_24h_chg < -0.012) {
+      regime = "BEAR_WEAK";
+   } else {
+      regime = "NEUTRAL_CONSOLIDATION";
+   }
+
+   const fundBtc = await fetchFunding("BTCUSDT");
+   const avg_fund = fundBtc;
+
+   return {
+      regime,
+      tradeable: !btc_whipsaw, // Only block completely during erratic 2-way whipsaws!
+      tradeableDirection: btc_dump ? "SHORT_ONLY" : (btc_pump ? "LONG_ONLY" : "BOTH"),
+      btc_dump,
+      btc_pump,
+      btc_whipsaw,
+      btc_chg: btc_15m_chg,
+      avg_fund,
+      price,
+      ema200
+   };
+}
+
+// --- SEC 2: WHALE READER ---
+async function readWhale(symbol: string, btc_chg: number) {
+   const c15 = await fetchKl(symbol, "15m", 210);
+   const c5 = await fetchKl(symbol, "5m", 30);
+   const c4h = await fetchKl(symbol, "4h", 20);
+
+   if (c15.length < 20 || c5.length < 15 || c4h.length < 10) {
+      throw new Error("Insufficient klines for whale reader");
+   }
+
+   const cvd15 = []; let c15s = 0; for(let i=c15.length-20; i<c15.length; i++) { c15s += (c15[i].takerBuy - c15[i].takerSell); cvd15.push(c15s); }
+   const cvd5 = []; let c5s = 0; for(let i=c5.length-15; i<c5.length; i++) { c5s += (c5[i].takerBuy - c5[i].takerSell); cvd5.push(c5s); }
+   const cvd4h = []; let c4hs = 0; for(let i=c4h.length-10; i<c4h.length; i++) { c4hs += (c4h[i].takerBuy - c4h[i].takerSell); cvd4h.push(c4hs); }
+
+   const slope15 = cvd15[cvd15.length-1] - cvd15[cvd15.length-6];
+   const slope5 = cvd5[cvd5.length-1] - cvd5[cvd5.length-6];
+   const slope4h = cvd4h[cvd4h.length-1] - cvd4h[cvd4h.length-4];
+
+   let pressure = 0;
+   for(let i=0; i<12; i++) {
+      const w = (12-i)/12;
+      const k = c15[c15.length-1 - i];
+      pressure += (k.takerBuy - k.takerSell) * w;
+   }
+   const avgVol = c15.slice(-20).map((x: any) => x.volume).reduce((a: number, b: number) => a + b, 0)/20;
+
+   const triple_bull = slope5 > 0 && slope15 > 0 && slope4h > 0;
+   const triple_bear = slope5 < 0 && slope15 < 0 && slope4h < 0;
+
+   // High-conviction operational flow alignment across 15m and 5m with taker orderflow pressure:
+   const directional_bull = (slope15 > 0 && slope5 > 0) || (slope15 > 35 && pressure > 0);
+   const directional_bear = (slope15 < 0 && slope5 < 0) || (slope15 < -35 && pressure < 0);
+   // Mixed ONLY when 15m and 5m directly oppose each other without clear directional pressure:
+   const cvd_mixed = !directional_bull && !directional_bear;
+
+   const oiData = await fetchOI(symbol, "15m", 4);
+   let oi_chg = 0;
+   if (oiData && oiData.length >= 4) {
+      const oi0 = parseFloat(oiData[oiData.length-1].sumOpenInterest);
+      const oi3 = parseFloat(oiData[0].sumOpenInterest);
+      oi_chg = (oi0 - oi3) / oi3;
+   }
+
+   const p0 = c15[c15.length-1].close;
+   const p3 = c15[c15.length-4].close;
+   const p_chg = (p0 - p3)/p3;
+
+   let scenario = "UNCLEAR";
+   if (p_chg > 0 && oi_chg > 0 && slope15 > 0) scenario = "INST_LONG";
+   else if (p_chg < 0 && oi_chg > 0 && slope15 < 0) scenario = "INST_SHORT";
+   else if (p_chg > 0 && oi_chg < 0 && slope15 > 0) scenario = "SHORT_COVER";
+   else if (p_chg < 0 && oi_chg < 0 && slope15 < 0) scenario = "LONG_LIQ";
+   else if (p_chg > 0 && oi_chg > 0 && slope15 < 0) scenario = "BULL_TRAP";
+   else if (p_chg < 0 && oi_chg > 0 && slope15 > 0) scenario = "BEAR_TRAP";
+
+   const fund = await fetchFunding(symbol);
+   const oiLatest = oiData?.[oiData.length - 1];
+   const oiTimestamp = Number(oiLatest?.timestamp);
+   const oi_available = Boolean(oiData && oiData.length >= 4 &&
+      Number.isFinite(oi_chg) && Number.isFinite(oi0Safe(oiData)) &&
+      (Number.isFinite(oiTimestamp) && Date.now() - oiTimestamp >= 0 && Date.now() - oiTimestamp <= 20 * 60 * 1000));
+   // Futures-only evidence collection. Spot is intentionally not queried.
+   const [futuresFlowResult, orderBookResult] = await Promise.allSettled([
+      fetchFuturesAggressorFlow(symbol),
+      fetchOrderBookEvidence(symbol)
+   ]);
+   const futuresFlow = futuresFlowResult.status === "fulfilled" ? futuresFlowResult.value : null;
+   const orderBook = orderBookResult.status === "fulfilled" ? orderBookResult.value : null;
+   
+   const corr = Math.abs(btc_chg) > 0.001 ? p_chg / btc_chg : 0;
+   const asset_strong = btc_chg < -0.003 && corr > -0.3;
+
+   return {
+      triple_bull, triple_bear, cvd_mixed,
+      hidden_buy: slope15 < 0 && pressure > 0,
+      hidden_sell: slope15 > 0 && pressure < 0,
+      scenario, oi_chg, oi_available, p_chg, fund, futuresFlow, orderBook,
+      f_danger: Math.abs(fund) > 0.07/100,
+      f_gold_long: fund < -0.03/100,
+      f_gold_short: fund > 0.04/100,
+      strong_acc: pressure > avgVol * 2.0,
+      strong_dis: pressure < -avgVol * 2.0,
+      asset_strong, c15, c5, slope5, slope15
+   };
+}
+
+// --- SEC 3: PRICE READER ---
+async function readPrice(symbol: string, kl: any[], kl5: any[] = []) {
+   if (!kl || kl.length < 50) {
+      throw new Error("Insufficient klines for price reader");
+   }
+   const hi = kl.map((k: any) => k.high);
+   const lo = kl.map((k: any) => k.low);
+   const cl = kl.map((k: any) => k.close);
+   const vo = kl.map((k: any) => k.volume);
+
+   const price = cl[cl.length-1];
+   const ema21 = calcEMA(cl, 21).pop() || 0;
+   const ema50 = calcEMA(cl, 50).pop() || 0;
+   const ema200 = calcEMA(cl, 200).pop() || 0;
+   
+   const atr14 = calcATR(hi, lo, cl, 14).pop() || 0;
+   const atr5 = calcATR(hi, lo, cl, 5).pop() || 0;
+   const atr20 = calcATR(hi, lo, cl, 20).pop() || 0;
+
+   const HH_HL = hi[hi.length-1] > hi[hi.length-4] && lo[lo.length-1] > lo[lo.length-4];
+   const LH_LL = hi[hi.length-1] < hi[hi.length-4] && lo[lo.length-1] < lo[lo.length-4];
+
+   const res10 = Math.max(...hi.slice(-11, -1));
+   const sup10 = Math.min(...lo.slice(-11, -1));
+   
+   const rvol5 = (vo.slice(-6, -1).reduce((a: number, b: number) => a+b, 0)/5) / (vo.slice(-21, -1).reduce((a: number, b: number) => a+b, 0)/20);
+   const compressed = (atr5/atr20) < 0.55 && rvol5 < 0.70;
+
+   const c0 = kl[kl.length-1];
+   const body = Math.abs(c0.close - c0.open);
+   const rng = c0.high - c0.low;
+   const bpct = rng > 0 ? body / rng : 0;
+   const u_wick = c0.high - Math.max(c0.open, c0.close);
+   const l_wick = Math.min(c0.open, c0.close) - c0.low;
+   const cpos = rng > 0 ? (c0.close - c0.low) / rng : 0.5;
+
+   const strong_bull_c = c0.close > c0.open && bpct > 0.60 && u_wick < body*0.30 && cpos > 0.75;
+   const strong_bear_c = c0.close < c0.open && bpct > 0.60 && l_wick < body*0.30 && cpos < 0.25;
+
+   const avg_vol = vo.slice(-21,-1).reduce((a: number, b: number) => a+b, 0)/20;
+   const rvol = vo[vo.length-1] / (avg_vol || 1);
+
+   const stop_hunt_bull = lo[lo.length-1] < sup10 && cl[cl.length-1] > sup10 && l_wick > body*2 && rvol > 1.8;
+   const stop_hunt_bear = hi[hi.length-1] > res10 && cl[cl.length-1] < res10 && u_wick > body*2 && rvol > 1.8;
+
+   const adxData = calcADX(hi, lo, cl, 14);
+   const adx = adxData.adx.pop() || 0;
+   const di_plus = adxData.diPlus.pop() || 0;
+   const di_minus = adxData.diMinus.pop() || 0;
+
+   const macdData = calcMACD(cl);
+   const hist = macdData.hist;
+   const hist_bull = hist[hist.length-1] > hist[hist.length-2] && hist[hist.length-1] > 0;
+   const hist_bear = hist[hist.length-1] < hist[hist.length-2] && hist[hist.length-1] < 0;
+
+   const rsi = calcRSI(cl, 14).pop() || 50;
+   const stData = calcSupertrend(hi, lo, cl, 10, 3);
+   const st_dir = stData.directions.pop();
+
+   // 5m Multi-timeframe confluence
+   let conf5_bull = false;
+   let conf5_bear = false;
+   if (kl5 && kl5.length >= 15) {
+      const cl5 = kl5.map((k: any) => k.close);
+      const ema9_5 = calcEMA(cl5, 9).pop() || 0;
+      const ema21_5 = calcEMA(cl5, 21).pop() || 0;
+      const last5 = kl5[kl5.length - 1];
+      conf5_bull = last5.close > ema9_5 && ema9_5 >= ema21_5;
+      conf5_bear = last5.close < ema9_5 && ema9_5 <= ema21_5;
+   }
+
+   // Trend Pullback Sniper Calculations
+   const distEma21 = Math.abs(price - ema21) / (ema21 || 1);
+   const nearEma21Long = distEma21 <= 0.020 || (lo[lo.length-1] <= ema21 && price >= ema21 * 0.990);
+   const nearEma21Short = distEma21 <= 0.020 || (hi[hi.length-1] >= ema21 && price <= ema21 * 1.010);
+
+   const bull_align = price > ema21 && ema21 > ema50 && ema50 > ema200;
+   const bear_align = price < ema21 && ema21 < ema50 && ema50 < ema200;
+
+   const pullback_long = (bull_align || (price > ema50 && ema50 > ema200)) &&
+                         adx >= 18 &&
+                         nearEma21Long &&
+                         (l_wick >= body * 0.5 || c0.close > c0.open) &&
+                         cpos >= 0.40 &&
+                         rsi >= 38 && rsi <= 58 &&
+                         rvol < 3.2;
+
+   const pullback_short = (bear_align || (price < ema50 && ema50 < ema200)) &&
+                          adx >= 18 &&
+                          nearEma21Short &&
+                          (u_wick >= body * 0.5 || c0.close < c0.open) &&
+                          cpos <= 0.60 &&
+                          rsi >= 42 && rsi <= 62 &&
+                          rvol < 3.2;
+
+   return {
+      price, ema21, ema50, ema200, atr14, atr20,
+      bull_align, bear_align,
+      HH_HL, LH_LL, compressed, rvol, avg_vol,
+      strong_bull_c, strong_bear_c, cpos, bpct,
+      stop_hunt_bull, stop_hunt_bear,
+      adx, di_plus, di_minus, hist_bull, hist_bear, hist,
+      rsi, rsi_bull: rsi > 52 && rsi < 73, rsi_bear: rsi > 27 && rsi < 48,
+      st_bull: st_dir === 1, st_bear: st_dir === -1,
+      taker: rng > 0 ? c0.takerBuy / (c0.takerBuy + c0.takerSell) : 0.5,
+      klines: kl, res10, sup10, volFade: false,
+      u_wick, l_wick, body, rng,
+      pullback_long, pullback_short, conf5_bull, conf5_bear
+   };
+}
+
+// --- SEC 4: INSTITUTIONAL EVIDENCE ENTRY ENGINE (NO SCORE) ---
+async function evaluateInstitutionalEntry(symbol: string, ctx: any) {
+   apexPredatorStats.totalEvaluations++;
+   // BTC is context only: a market-wide BTC whipsaw must not suppress an independently violent altcoin Futures wave.
+   if (!isLibyaTradingAllowed()) return { signal: "WAIT", reason: "OUTSIDE_LIBYA_HOURS" };
+
+   const w = await readWhale(symbol, ctx.btc_chg);
+   const p: any = await readPrice(symbol, w.c15, w.c5);
+   // readPrice uses 15m context; ignition detection requires a separate live 1m Futures feed.
+   const waveCandles = await fetchKl(symbol, "1m", 30);
+   const wavePrice = waveCandles.length ? waveCandles[waveCandles.length - 1].close : p.price;
+   updateRejectedSignalsOutcomes(symbol, p.price, p.klines);
+   updateDirectionTracking(symbol, p.price);
+   p.price = wavePrice;
+
+   // Include the still-forming 1m Futures candle to avoid waiting for candle close.
+   const closedCandles = waveCandles.slice(-30);
+   const previousInstitutionalState = institutionalStateBySymbol.get(symbol);
+   // Re-fetch a missing/stale depth snapshot before allowing an executable entry.
+   let executionOrderBook = w.orderBook;
+   if (!executionOrderBook || !Number.isFinite(executionOrderBook.observedAt) ||
+       Date.now() - executionOrderBook.observedAt > 8_000) {
+      try { executionOrderBook = await fetchOrderBookEvidence(symbol); }
+      catch { executionOrderBook = null; }
+   }
+   w.orderBook = executionOrderBook;
+   const liquidationFlowAtEntry = getFuturesLiquidationFlow(symbol);
+   const liquidationFeedConnected = getFuturesWaveFeedStatus().liquidationFeedConnected;
+   const institutional = evaluateInstitutionalMarket({
+      symbol,
+      timestamp: Date.now(),
+      price: wavePrice,
+      candles: closedCandles,
+      futuresFlow: w.futuresFlow,
+      orderBook: executionOrderBook,
+      oiChange: w.oi_chg,
+      oiAvailable: w.oi_available === true,
+      liquidationFlow: liquidationFlowAtEntry,
+      liquidationFeedConnected,
+      previousState: previousInstitutionalState?.state as any,
+      previousDirection: previousInstitutionalState?.direction as any,
+      fundingRate: Number.isFinite(w.fund) ? w.fund : null,
+      btcChange: Number.isFinite(ctx.btc_chg) ? ctx.btc_chg : null
+   });
+
+   if (institutional.state !== "DATA_INSUFFICIENT") {
+      institutionalStateBySymbol.set(symbol, { state: institutional.state, direction: institutional.direction });
+   }
+   p.institutionalEvidence = institutional;
+   p.institutionalEntryCandles = waveCandles;
+   p.institutionalInvalidation = institutional.metrics.invalidationLevel;
+   if (institutional.state === "DATA_INSUFFICIENT") {
+      addLog(`⛔ ${symbol}: Institutional entry blocked — ${institutional.reason} Missing: ${institutional.missingEvidence.join(", ")}`, "warn");
+      return { signal: "WAIT", reason: institutional.reason, p, w, ctx, institutional };
+   }
+   if (!institutional.canEnter || institutional.direction === "NONE") {
+      if (institutional.state !== "DORMANT") {
+         addLog(`🔎 ${symbol}: ${institutional.state} — ${institutional.reason}`, "info");
       }
-    }));
-    diagnostics.protectionCycles++;diagnostics.lastProtectionAt=Date.now();
-    persistEngineSnapshot();
-  }finally{protecting=false;}
+      return { signal: "WAIT", reason: institutional.reason, p, w, ctx, institutional };
+   }
+
+   const direction = institutional.direction;
+   const waveAtr = calcATR(waveCandles.map((c: any) => c.high), waveCandles.map((c: any) => c.low), waveCandles.map((c: any) => c.close), 14).pop() || p.atr14;
+   const entryQuality = evaluateEntryQuality({
+      side: direction,
+      price: wavePrice,
+      atr: waveAtr,
+      now: Date.now(),
+      candles: waveCandles.slice(-3),
+      flow: w.futuresFlow,
+      oiChange: w.oi_available ? w.oi_chg : null,
+      oiPriceChange: Number.isFinite(w.p_chg) ? w.p_chg : null,
+      cvd5mSlope: Number.isFinite(w.slope5) ? w.slope5 : null,
+      cvd15mSlope: Number.isFinite(w.slope15) ? w.slope15 : null,
+      cvd4hSlope: Number.isFinite(w.slope4h) ? w.slope4h : null
+   });
+   if (!entryQuality.allowed) {
+      addLog(`⛔ ${symbol}: Entry quality gate — ${entryQuality.quality}: ${entryQuality.reasons.join(" | ")}`, "warn");
+      return { signal: "WAIT", reason: entryQuality.reasons.join(" | "), p, w, ctx, institutional, entryQuality };
+   }
+
+   // ─── STRICT INSTITUTIONAL PRE-ENTRY GATES ───
+   // 1. CVD Multi-timeframe Confluence (Hard Veto if whales are positioning against the move)
+   if (entryQuality.cvdState === "OPPOSING") {
+      addLog(`⛔ ${symbol}: [CVD VETO] Higher timeframe CVD (5m/15m) opposes ${direction}. Whales are positioning against this move.`, "warn");
+      return { signal: "WAIT", reason: "INSTITUTIONAL_CVD_OPPOSING", p, w, ctx, institutional, entryQuality };
+   }
+
+   // 2. Anti-Overextension Guard (Avoid entering after move has already exhausted its initial surge)
+   const directionalMoveAtr = entryQuality.timingGate.directionalMoveAtr;
+   if (directionalMoveAtr !== null && directionalMoveAtr > 1.20) {
+      addLog(`⛔ ${symbol}: [OVEREXTENSION VETO] Move already extended ${directionalMoveAtr.toFixed(2)} ATR > 1.20 ATR in ${direction}. Avoid chasing top/bottom.`, "warn");
+      return { signal: "WAIT", reason: "LATE_EXPANSION_OVEREXTENDED", p, w, ctx, institutional, entryQuality };
+   }
+
+   // 3. Anti-Counter-Trend Candle Guard (Do not catch falling knives or fight active expansion)
+   if (directionalMoveAtr !== null && directionalMoveAtr < 0) {
+      addLog(`⛔ ${symbol}: [COUNTER-TREND VETO] Recent 1m candles are moving opposite to ${direction} (${directionalMoveAtr.toFixed(2)} ATR). Do not catch falling knife.`, "warn");
+      return { signal: "WAIT", reason: "COUNTER_TREND_CANDLE_BLOCK", p, w, ctx, institutional, entryQuality };
+   }
+
+   // 4. 30s Execution Tape Momentum Synchronization (Avoid entering when 30s tape is already reversing)
+   const pChange30s = w.futuresFlow?.priceChange30sPct;
+   if (Number.isFinite(pChange30s)) {
+      if (direction === "LONG" && pChange30s < -0.0001) {
+         addLog(`⛔ ${symbol}: [30S TAPE VETO] 30s micro-tape is declining (${(pChange30s * 100).toFixed(3)}%) against LONG entry.`, "warn");
+         return { signal: "WAIT", reason: "30S_TAPE_DECLINING", p, w, ctx, institutional, entryQuality };
+      }
+      if (direction === "SHORT" && pChange30s > 0.0001) {
+         addLog(`⛔ ${symbol}: [30S TAPE VETO] 30s micro-tape is rising (${(pChange30s * 100).toFixed(3)}%) against SHORT entry.`, "warn");
+         return { signal: "WAIT", reason: "30S_TAPE_RISING", p, w, ctx, institutional, entryQuality };
+      }
+   }
+
+   // 5. RSI Overbought / Oversold Exhaustion Guard
+   if (direction === "LONG" && p.rsi > 68) {
+      addLog(`⛔ ${symbol}: [RSI EXHAUSTION VETO] RSI ${p.rsi.toFixed(1)} > 68 (Overbought exhaustion).`, "warn");
+      return { signal: "WAIT", reason: "RSI_OVERBOUGHT_EXHAUSTION", p, w, ctx, institutional, entryQuality };
+   }
+   if (direction === "SHORT" && p.rsi < 32) {
+      addLog(`⛔ ${symbol}: [RSI EXHAUSTION VETO] RSI ${p.rsi.toFixed(1)} < 32 (Oversold exhaustion).`, "warn");
+      return { signal: "WAIT", reason: "RSI_OVERSOLD_EXHAUSTION", p, w, ctx, institutional, entryQuality };
+   }
+
+   // 6. Minimum 30s Executed Flow Liquidity Floor (Avoid dead chop & micro-penny noise)
+   const totalFlow30s = (w.futuresFlow?.buyQuote30s || w.futuresFlow?.buyQuote || 0) + (w.futuresFlow?.sellQuote30s || w.futuresFlow?.sellQuote || 0);
+   if (totalFlow30s < 3000) {
+      addLog(`⛔ ${symbol}: [LIQUIDITY FLOOR VETO] 30s executed flow ($${totalFlow30s.toFixed(0)}) < $3,000 minimum institutional floor.`, "warn");
+      return { signal: "WAIT", reason: "LOW_MICRO_LIQUIDITY", p, w, ctx, institutional, entryQuality };
+   }
+
+   const rawInvalidation = institutional.metrics.invalidationLevel;
+   if (!Number.isFinite(rawInvalidation) || (direction === "LONG" ? rawInvalidation >= p.price : rawInvalidation <= p.price) || !(p.atr14 > 0)) {
+      addLog(`⛔ ${symbol}: Structural invalidation level is invalid; trade rejected.`, "warn");
+      return { signal: "WAIT", reason: "INVALID_STRUCTURAL_INVALIDATION", p, w, ctx, institutional };
+   }
+
+   // Calibrate structural invalidation with realistic 0.80 * ATR breathing room to prevent 70-second noise stopouts
+   const minSafeBuffer = waveAtr * 0.80;
+   const invalidation = direction === "LONG" 
+      ? Math.min(rawInvalidation, wavePrice - minSafeBuffer) 
+      : Math.max(rawInvalidation, wavePrice + minSafeBuffer);
+   institutional.metrics.invalidationLevel = invalidation;
+   p.institutionalInvalidation = invalidation;
+
+   // ─── 7. PRE-ENTRY EXIT SIMULATION (ربط شروط الخروج بالدخول) ───
+   // Dry-run evaluateInstitutionalExit on current live price & flow:
+   // If the current market conditions would immediately trigger an EXIT or PROTECT action, DO NOT ENTER!
+   const preEntryExitCheck = evaluateInstitutionalExit({
+      direction,
+      price: wavePrice,
+      entry: wavePrice,
+      stop: invalidation,
+      structureInvalidated: false,
+      futuresFlow: w.futuresFlow || null,
+      fundingRate: Number.isFinite(w.fund) ? w.fund : null,
+      timestamp: Date.now()
+   });
+
+   if (preEntryExitCheck.action === "EXIT" || preEntryExitCheck.action === "PROTECT") {
+      addLog(`⛔ ${symbol}: [PRE-ENTRY EXIT SIMULATION VETO] Current executed flow already fails exit test (${preEntryExitCheck.action}): ${preEntryExitCheck.reasons.join(" | ")}. Entry aborted to prevent immediate exit.`, "warn");
+      return { signal: "WAIT", reason: "PRE_ENTRY_EXIT_CONDITION_ACTIVE", p, w, ctx, institutional, entryQuality };
+   }
+
+   // ─── 8. DELTA SAFETY MARGIN (منع الدخول على دلتا ضعيفة أو مقلوبة) ───
+   const deltaQuote = (w.futuresFlow?.buyQuote || 0) - (w.futuresFlow?.sellQuote || 0);
+   if (direction === "LONG" && deltaQuote <= 500) {
+      addLog(`⛔ ${symbol}: [DELTA MARGIN VETO] 1m net delta ($${deltaQuote.toFixed(0)}) is too weak/negative for LONG entry.`, "warn");
+      return { signal: "WAIT", reason: "WEAK_NET_DELTA_LONG", p, w, ctx, institutional, entryQuality };
+   }
+   if (direction === "SHORT" && deltaQuote >= -500) {
+      addLog(`⛔ ${symbol}: [DELTA MARGIN VETO] 1m net delta ($${deltaQuote.toFixed(0)}) is too weak/positive for SHORT entry.`, "warn");
+      return { signal: "WAIT", reason: "WEAK_NET_DELTA_SHORT", p, w, ctx, institutional, entryQuality };
+   }
+
+   // ─── 9. ANTI-PING-PONG & LOSS RE-ENTRY LOCK (منع فخ التردد العرضي والتداول العكسي السريع) ───
+   const pingPongCheck = isDirectionInAntiPingPong(symbol, direction);
+   if (pingPongCheck.blocked) {
+      addLog(`⛔ ${symbol}: [ANTI-PING-PONG VETO] ${pingPongCheck.reason}`, "warn");
+      return { signal: "WAIT", reason: pingPongCheck.reason, p, w, ctx, institutional, entryQuality };
+   }
+
+   // ─── 10. TREND STRUCTURE ALIGNMENT (منع الشورت في مسار صاعد ومنع الشراء في هبوط حاد) ───
+   // Phase 2 audit revealed 95% of losses came from repeated SHORTs against creeping bullish EMA structure
+   if (direction === "SHORT" && p.price > p.ema21 && p.ema21 > p.ema50) {
+      addLog(`⛔ ${symbol}: [TREND ALIGNMENT VETO] Cannot SHORT while 15m price ($${p.price.toFixed(4)}) is above bullish EMA stack (EMA21: $${p.ema21.toFixed(4)} > EMA50: $${p.ema50.toFixed(4)}).`, "warn");
+      return { signal: "WAIT", reason: "SHORT_INTO_BULLISH_EMA_STACK", p, w, ctx, institutional, entryQuality };
+   }
+   if (direction === "LONG" && p.price < p.ema21 && p.ema21 < p.ema50) {
+      addLog(`⛔ ${symbol}: [TREND ALIGNMENT VETO] Cannot LONG while 15m price ($${p.price.toFixed(4)}) is below bearish EMA stack (EMA21: $${p.ema21.toFixed(4)} < EMA50: $${p.ema50.toFixed(4)}).`, "warn");
+      return { signal: "WAIT", reason: "LONG_INTO_BEARISH_EMA_STACK", p, w, ctx, institutional, entryQuality };
+   }
+
+   // ─── 11. DEAD CHOP & COMPRESSED VOLATILITY VETO (منع التداول في نطاق ميت لا يغطي الرسوم) ───
+   const atrVolatilityPct = (p.atr14 / (p.price || 1));
+   if (atrVolatilityPct < 0.0018) {
+      addLog(`⛔ ${symbol}: [DEAD CHOP VETO] 15m ATR is only ${(atrVolatilityPct * 100).toFixed(3)}% of price (< 0.18% minimum floor). Move cannot clear spread/fees.`, "warn");
+      return { signal: "WAIT", reason: "DEAD_CHOP_LOW_VOLATILITY", p, w, ctx, institutional, entryQuality };
+   }
+
+   // ─── 12. CHOP & LOW-LIQUIDITY HIGH-BAR QUALITY GATE ───
+   // In low ADX or Asian dead-zone hours (AVOID_HOURS), require explosive confirmed breakout only
+   const currentUtcHour = new Date().getUTCHours();
+   const isLowLiquiditySession = AVOID_HOURS.includes(currentUtcHour);
+   if (isLowLiquiditySession && institutional.entryType !== "CONFIRMED_BREAKOUT") {
+      addLog(`⛔ ${symbol}: [SESSION CHOP VETO] During low-liquidity hours (${currentUtcHour}:00 UTC), only CONFIRMED_BREAKOUT setups are permitted. Speculative ignition blocked.`, "warn");
+      return { signal: "WAIT", reason: "LOW_LIQUIDITY_SESSION_IGNITION_BLOCKED", p, w, ctx, institutional, entryQuality };
+   }
+   if ((p.adx < 20 || (!p.HH_HL && !p.LH_LL)) && institutional.entryType !== "CONFIRMED_BREAKOUT") {
+      addLog(`⛔ ${symbol}: [CHOP FILTER] Market is in non-directional chop (ADX ${p.adx.toFixed(1)} < 20). Early ignition forbidden; requires confirmed breakout.`, "warn");
+      return { signal: "WAIT", reason: "CHOP_REQUIRES_CONFIRMED_BREAKOUT", p, w, ctx, institutional, entryQuality };
+   }
+
+   const reasoning: any = {
+      regime: p.HH_HL ? "TREND_UP" : p.LH_LL ? "TREND_DOWN" : "TRANSITION",
+      location: {
+         nearestResistance: p.res10,
+         nearestSupport: p.sup10,
+         rangeHigh: p.res10,
+         rangeLow: p.sup10
+      },
+      scenario: { primary: { type: direction === "LONG" ? (institutional.entryType === "EARLY_IGNITION" ? "IGNITION_LONG" : "BREAKOUT_LONG") : (institutional.entryType === "EARLY_IGNITION" ? "IGNITION_SHORT" : "BREAKOUT_SHORT"), state: institutional.entryType === "CONFIRMED_BREAKOUT" ? "CONFIRMED" : "EARLY", bias: direction } },
+      confirmation: { isConfirmed: institutional.entryType === "CONFIRMED_BREAKOUT", isEarlyIgnition: institutional.entryType === "EARLY_IGNITION", confirmedSignal: direction, reason: institutional.reason },
+      timingGate: entryQuality.timingGate,
+      flow: {
+         state: "FUTURES_EXECUTED_AGGRESSOR_FLOW",
+         evidenceFor: institutional.evidenceFor,
+         evidenceAgainst: institutional.evidenceAgainst,
+         persistenceState: entryQuality.flow.persistenceState,
+         persistenceScore: entryQuality.flow.persistenceScore
+      },
+      entryQuality,
+      entryTimeframe: "1m+30s execution / 5m context",
+      futuresFlowAtEntry: w.futuresFlow,
+      entryDecisionWindows: { context: "5m", confirmation: "1m", execution: "30s", optionalMicrostructure: "5s" },
+      liquidationFlowAtEntry: liquidationFlowAtEntry,
+      openInterestChangeAtEntry: w.oi_available ? w.oi_chg : null,
+      orderBookAtEntry: institutional.dataQuality.orderBook ? w.orderBook : null,
+      institutional
+   };
+   const grade = { label: institutional.entryType === "CONFIRMED_BREAKOUT" ? "INSTITUTIONAL_CONFIRMED" : "INSTITUTIONAL_EARLY", risk: 0.007, mult: 1.0 };
+   if (direction === "LONG") apexPredatorStats.acceptedLongs++;
+   else apexPredatorStats.acceptedShorts++;
+
+   addLog(
+      `🧠 [INSTITUTIONAL ${institutional.state}] ${direction} ${symbol} | ${institutional.reason} | ${institutional.evidenceFor.join(" | ")}`,
+      "success"
+   );
+   return {
+      signal: direction,
+      grade,
+      setupType: institutional.entryType === "EARLY_IGNITION" ? "INSTITUTIONAL_IGNITION" : "INSTITUTIONAL_BREAKOUT",
+      p, w, ctx, reasoning, institutional
+   };
 }
-export async function runApexLoop(){if(rolloverPending){await completePaperRollover();return;}if(!rolling)await scanEntries();}
-export function startEngine(){
-  institutionalMonitoringEnabled=true;
-  syncMarketSubscriptions();
-  if(scanTimer)clearInterval(scanTimer);
-  if(protectTimer)clearInterval(protectTimer);
-  protectTimer=setInterval(()=>{void runProtectionCycle();},PROTECT_INTERVAL_MS);
-  scanTimer=setInterval(()=>{void runApexLoop();},SCAN_INTERVAL_MS);
-  void runApexLoop();
-  persistEngineSnapshot();
-  addLog(ADAPTIVE_STRATEGY_ID+" initialized PAPER; 15m two-hour breakout and three-hour trend correction; price direction confirmation + bounded retries; fixed 1.2R target / SL / time exits; OI/depth/fee gates; live Binance WebSocket "+
-    (liveWebsocketEnabled?"ON":"OFF")+" by default, route /market/stream; decision gate and reversal engine enabled.","success");
+
+// --- SEC 5: EXECUTION ---
+function executeTrade(symbol: string, decision: any) {
+   if (isSymbolInCooldown(symbol)) {
+      addLog(`⏳ [تبريد رمزي] تم تخطي تنفيذ صفقة على ${symbol} لأن الرمز يخضع لفترة تهدئة بعد إغلاق سابق لمنع التكرار وحرق الرسوم.`, 'info');
+      return;
+   }
+
+   const { p, w, grade, setupType, ctx, reasoning, institutional } = decision;
+   const isPullback = setupType === "PULLBACK_SNIPER";
+   // Dynamic Risk Sizing based on Market Regime:
+   // If market regime is RANGE or TRANSITION, reduce risk by 50% to shield capital from choppy churn!
+   const isChoppyRegime = reasoning?.regime === "RANGE" || reasoning?.regime === "TRANSITION" || ctx?.regime === "RANGING";
+   const regimeRiskMult = isChoppyRegime ? 0.50 : 1.0;
+   const riskAmt = virtualBalance * grade.risk * grade.mult * regimeRiskMult;
+   if (regimeRiskMult < 1.0) {
+      addLog(`🛡️ [DYNAMIC RISK] تم تخفيض حجم المخاطرة بنسبة 50% لصفقة ${symbol} لوجود السوق في ريجيم متذبذب (${reasoning?.regime || ctx?.regime}).`, 'info');
+   }
+
+   const entryTiming = extractEntryTiming();
+   const marketRegimeContext = extractMarketRegimeContext(p, ctx, reasoning);
+
+   if (decision.signal === "LONG") {
+      const entry = p.price;
+      const c = p.klines;
+      const realLow = Math.min(c[c.length-1].low, c[c.length-2].low, c[c.length-3].low);
+      const isBounce = setupType === "BOUNCE_SNIPER";
+      // Pillar 5: Tight Structural Stop Loss with compressed buffer
+      const structuralSlPad = p.atr14 * (isBounce ? 0.25 : (isPullback ? 0.35 : 0.45));
+      const evidenceInvalidation = Number.isFinite(p.institutionalInvalidation) ? p.institutionalInvalidation : realLow;
+      const rawSl = Math.min(realLow, evidenceInvalidation) - structuralSlPad;
+
+      // MANDATORY SL FLOOR: Stop-loss must never be closer than 0.8 * ATR or 0.6% of entry
+      const minSlDistance = Math.max(p.atr14 * 0.8, entry * 0.006);
+      const sl = Math.min(rawSl, entry - minSlDistance);
+      const realSlDist = entry - sl;
+      if (realSlDist <= 0 || realSlDist < minSlDistance * 0.95) return;
+      const initialSlDist = Math.abs(entry - sl);
+
+      const tp1 = entry + (initialSlDist * TP1_R); // Quick Win TP1 (Banks 40% of trade)
+      const tp2 = entry + (initialSlDist * TP2_R); // Major Target TP2 (Banks 35% of trade)
+      const tp3 = entry + (initialSlDist * TP3_R); // Runner TP3 (Banks 25% of trade)
+
+      const calculatedRR = (tp3 - entry) / realSlDist;
+      if (calculatedRR < MIN_RR_REQUIRED) {
+         addLog(`❌ رُفض LONG ${symbol}: RR الفعلي (${calculatedRR.toFixed(2)}) أقل من الحد الأدنى (${MIN_RR_REQUIRED})`, "error");
+         return;
+      }
+
+      // IRON NOTIONAL & MARGIN CEILING:
+      // Maximum contract value cannot exceed 10x virtualBalance (e.g. $10,000 max for $1,000 balance).
+      // Maximum margin allocated cannot exceed 15% of virtualBalance ($150 max).
+      const maxAllowedNotional = virtualBalance * 10;
+      const maxMarginCap = virtualBalance * 0.15;
+      const maxPosCap = Math.min(maxAllowedNotional / entry, (maxMarginCap * 10) / entry);
+
+      let pos = riskAmt / realSlDist;
+      if (pos > maxPosCap) {
+         addLog(`🛡️ [NOTIONAL CAP] تم تقليص كمية العقد لـ ${symbol} من ${pos.toFixed(2)} إلى ${maxPosCap.toFixed(2)} للحفاظ على سقف الرافعة (القيمة القصوى: $${(maxPosCap * entry).toFixed(2)}).`, "info");
+         pos = maxPosCap;
+      }
+      const setupLabel = isBounce ? "🏹 قناص فخاخ السيولة" : (isPullback ? "🎯 قناص الارتداد" : "⚡ اختراق الزخم");
+      const newTrade = {
+         symbol, direction: "LONG", entry, sl, initialSlDist, tp1, tp2, tp3,
+         pos, initialPos: pos, entryTime: new Date().toISOString(),
+         entryTiming, marketRegimeContext,
+         part_a: 0.40, part_b: 0.35, part_c: 0.25,
+         a_closed: false, b_closed: false, c_closed: false,
+         be_done: false, micro_banked: false, grade: grade.label, pnl: 0,
+         institutionalEvidence: institutional, institutionalInvalidationLevel: p.institutionalInvalidation,
+         setupType: isBounce ? "BOUNCE_SNIPER" : (isPullback ? "PULLBACK_SNIPER" : "BREAKOUT_MOMENTUM"),
+         setupLabel,
+         atr: p.atr14, peak_r: 0,
+         reasoning: decision.reasoning,
+         highestPrice: entry,
+         lowestPrice: entry,
+         candlesBeforeEntry: formatCandles(p.institutionalEntryCandles || p.klines || [], 40),
+         whaleData: {
+            scenario: w.scenario,
+            hiddenBuy: w.hidden_buy ? "مخفي (شراء)" : "لا يوجد",
+            strongAcc: w.strong_acc ? "حركة مستويات السيولة العالية" : "طبيعي",
+            fund: String((w.fund * 100).toFixed(4)) + "%",
+            institutionalBias: !w.oi_available ? "غير متاح" : w.oi_chg > 0.001 ? "ارتفاع العقود المفتوحة" : w.oi_chg < -0.002 ? "انخفاض العقود المفتوحة" : "تغير محايد",
+         },
+         priceData: {
+            rsi: p.rsi.toFixed(2),
+            adx: p.adx.toFixed(2),
+            marketAlignment: p.bull_align ? "متوافق مع الصعود" : p.bear_align ? "متعارض مع الصعود" : "غير واضح"
+         }
+      };
+      activeTrades.push(newTrade);
+      registerTradeForDirectionTracking(newTrade);
+      addLog(`✅ LONG ${symbol} [${setupLabel}] | دخول: ${entry.toFixed(4)} | SL: ${sl.toFixed(4)} | Institutional evidence chain confirmed`, "success");
+   } else {
+      const entry = p.price;
+      const c = p.klines;
+      const realHigh = Math.max(c[c.length-1].high, c[c.length-2].high, c[c.length-3].high);
+      const isBounce = setupType === "BOUNCE_SNIPER";
+      // Pillar 5: Tight Structural Stop Loss with compressed buffer
+      const structuralSlPad = p.atr14 * (isBounce ? 0.25 : (isPullback ? 0.35 : 0.45));
+      const evidenceInvalidation = Number.isFinite(p.institutionalInvalidation) ? p.institutionalInvalidation : realHigh;
+      const rawSl = Math.max(realHigh, evidenceInvalidation) + structuralSlPad;
+
+      // MANDATORY SL FLOOR: Stop-loss must never be closer than 0.8 * ATR or 0.6% of entry
+      const minSlDistance = Math.max(p.atr14 * 0.8, entry * 0.006);
+      const sl = Math.max(rawSl, entry + minSlDistance);
+      const realSlDist = sl - entry;
+      if (realSlDist <= 0 || realSlDist < minSlDistance * 0.95) return;
+      const initialSlDist = Math.abs(entry - sl);
+
+      const tp1 = entry - (initialSlDist * TP1_R);
+      const tp2 = entry - (initialSlDist * TP2_R);
+      const tp3 = entry - (initialSlDist * TP3_R);
+
+      const calculatedRR = (entry - tp3) / realSlDist;
+      if (calculatedRR < MIN_RR_REQUIRED) {
+         addLog(`❌ رُفض SHORT ${symbol}: RR الفعلي (${calculatedRR.toFixed(2)}) أقل من الحد الأدنى (${MIN_RR_REQUIRED})`, "error");
+         return;
+      }
+
+      // IRON NOTIONAL & MARGIN CEILING:
+      // Maximum contract value cannot exceed 10x virtualBalance (e.g. $10,000 max for $1,000 balance).
+      // Maximum margin allocated cannot exceed 15% of virtualBalance ($150 max).
+      const maxAllowedNotional = virtualBalance * 10;
+      const maxMarginCap = virtualBalance * 0.15;
+      const maxPosCap = Math.min(maxAllowedNotional / entry, (maxMarginCap * 10) / entry);
+
+      let pos = riskAmt / realSlDist;
+      if (pos > maxPosCap) {
+         addLog(`🛡️ [NOTIONAL CAP] تم تقليص كمية العقد لـ ${symbol} من ${pos.toFixed(2)} إلى ${maxPosCap.toFixed(2)} للحفاظ على سقف الرافعة (القيمة القصوى: $${(maxPosCap * entry).toFixed(2)}).`, "info");
+         pos = maxPosCap;
+      }
+      const setupLabel = isBounce ? "🏹 قناص فخاخ السيولة" : (isPullback ? "🎯 قناص الارتداد" : "⚡ اختراق الزخم");
+      const newTrade = {
+         symbol, direction: "SHORT", entry, sl, initialSlDist, tp1, tp2, tp3,
+         pos, initialPos: pos, entryTime: new Date().toISOString(),
+         entryTiming, marketRegimeContext,
+         part_a: 0.40, part_b: 0.35, part_c: 0.25,
+         a_closed: false, b_closed: false, c_closed: false,
+         be_done: false, micro_banked: false, grade: grade.label, pnl: 0,
+         institutionalEvidence: institutional, institutionalInvalidationLevel: p.institutionalInvalidation,
+         setupType: isBounce ? "BOUNCE_SNIPER" : (isPullback ? "PULLBACK_SNIPER" : "BREAKOUT_MOMENTUM"),
+         setupLabel,
+         atr: p.atr14, peak_r: 0,
+         reasoning: decision.reasoning,
+         highestPrice: entry,
+         lowestPrice: entry,
+         candlesBeforeEntry: formatCandles(p.klines || [], 40),
+         whaleData: {
+            scenario: w.scenario,
+            hiddenBuy: w.hidden_sell ? "مخفي (بيع)" : "لا يوجد",
+            strongAcc: w.strong_dis ? "تفريغ السيولة المؤسساتي" : "طبيعي",
+            fund: String((w.fund * 100).toFixed(4)) + "%",
+            institutionalBias: !w.oi_available ? "غير متاح" : w.oi_chg > 0.001 ? "ارتفاع العقود المفتوحة" : w.oi_chg < -0.002 ? "انخفاض العقود المفتوحة" : "تغير محايد",
+         },
+         priceData: {
+            rsi: p.rsi.toFixed(2),
+            adx: p.adx.toFixed(2),
+            marketAlignment: p.bear_align ? "متوافق مع الهبوط" : p.bull_align ? "متعارض مع الهبوط" : "غير واضح"
+         }
+      };
+      activeTrades.push(newTrade);
+      registerTradeForDirectionTracking(newTrade);
+      addLog(`✅ SHORT ${symbol} [${setupLabel}] | دخول: ${entry.toFixed(4)} | SL: ${sl.toFixed(4)} | Institutional evidence chain confirmed`, "success");
+   }
+}
+
+// --- SEC 6: EXIT BRAIN ---
+async function exitBrain(trade: any, ctx: any) {
+   const t = trade;
+   const w = await readWhale(t.symbol, 0); // Fast check
+   const p = await readPrice(t.symbol, w.c15);
+   
+   const price = p.price;
+   t.currentPrice = price;
+
+   const slDist = t.initialSlDist || Math.abs(t.entry - t.sl);
+   const profitR = t.direction === "LONG" ? (price - t.entry)/slDist : (t.entry - price)/slDist;
+   t.profitR = profitR;
+   if (profitR > t.peak_r) t.peak_r = profitR;
+
+   // Floating PnL Mark-to-Market calculation (Exact match with closePart and closeTradeFull formulas)
+   const effectiveExitPrice = t.direction === "LONG"
+      ? price * (1 - slippageRate)
+      : price * (1 + slippageRate);
+
+   const rawRemainingFloating = (t.direction === "LONG" ? (effectiveExitPrice - t.entry) : (t.entry - effectiveExitPrice)) * t.pos;
+   const estimatedRemainingFees = ((t.entry * t.pos) + (effectiveExitPrice * t.pos)) * feeRate;
+   const remainingNetFloating = rawRemainingFloating - estimatedRemainingFees;
+
+   // t.pnl represents total Mark-to-Market net PnL of this trade (realized from partials + unrealized remaining)
+   t.pnl = (t.realizedPnl || 0) + remainingNetFloating;
+
+   // Record trade journey periodic snapshot (MFE/MAE tracking)
+   logTradeJourneySnapshot(t, price, t.pnl);
+
+   // --- SEC 6.1: INSTITUTIONAL EXECUTED-FLOW EXIT ENGINE (NO SCORE) ---
+   const institutionalInvalidation = Number.isFinite(t.institutionalInvalidationLevel)
+      ? t.institutionalInvalidationLevel
+      : t.sl;
+   const structureInvalidated = t.direction === "LONG"
+      ? price < institutionalInvalidation
+      : price > institutionalInvalidation;
+   const exitEvidence = evaluateInstitutionalExit({
+      direction: t.direction,
+      price,
+      entry: t.entry,
+      stop: t.sl,
+      structureInvalidated,
+      futuresFlow: w.futuresFlow || null,
+      fundingRate: Number.isFinite(w.fund) ? w.fund : null,
+      timestamp: Date.now()
+   });
+
+   if (exitEvidence.action === "EXIT") {
+      // Grace incubation window: protect against instant bid/ask spread micro noise in the first 90 seconds
+      // unless price hits the hard protective stop loss (t.sl)
+      const tradeAgeMs = Date.now() - new Date(t.entryTime).getTime();
+      const isHardStopHit = t.direction === "LONG" ? price <= t.sl : price >= t.sl;
+      if (tradeAgeMs < 90_000 && !isHardStopHit) {
+         addLog(`⏳ [INCUBATION GRACE] ${t.symbol} ${t.direction} عمر الصفقة ${(tradeAgeMs / 1000).toFixed(0)}s (< 90s). امتصاص ذبذبة السبريد ومنع الخروج المبكر بعد ثوانٍ.`, "info");
+      } else {
+         addLog(`🚨 [INSTITUTIONAL REVERSAL CONFIRMED] ${t.symbol} ${t.direction} at ${profitR.toFixed(2)}R | ${exitEvidence.reasons.join(" | ")}`, "warn");
+         closeTradeFull(t, "Institutional Structure + Futures Flow Reversal");
+         return;
+      }
+   }
+   if (exitEvidence.action === "PROTECT") {
+      addLog(`🛡️ [INSTITUTIONAL EXHAUSTION WARNING] ${t.symbol} ${t.direction} | ${exitEvidence.reasons.join(" | ")}`, "info");
+      if (profitR >= 0.30) {
+         const protectedStop = t.direction === "LONG"
+            ? t.entry + slDist * 0.10
+            : t.entry - slDist * 0.10;
+         if (t.direction === "LONG") t.sl = Math.max(t.sl, protectedStop);
+         else t.sl = Math.min(t.sl, protectedStop);
+         t.be_done = true;
+      }
+   }
+
+   const futuresDelta = w.futuresFlow ? w.futuresFlow.buyQuote - w.futuresFlow.sellQuote : 0;
+   const supportiveFlow = t.direction === "LONG" ? futuresDelta > 0 : futuresDelta < 0;
+   const isTsunamiRunner = supportiveFlow && profitR >= 1.0 && exitEvidence.action === "HOLD";
+   const isBenignPullback = supportiveFlow && profitR > 0 && exitEvidence.action === "HOLD";
+
+   // REGIME-ADAPTIVE HIT & RUN ("اضرب واهرب" في الريجيم العرضي أو الشك في استمرار الاتجاه)
+   const hitAndRun = evaluateHitAndRunPolicy({
+      direction: t.direction,
+      profitR,
+      peakR: t.peak_r || 0,
+      aClosed: Boolean(t.a_closed),
+      entryRegime: t.reasoning?.regime || t.marketRegimeContext?.regime || null,
+      adx: p.adx || 0,
+      rvol: p.rvol || 1,
+      hhHl: Boolean(p.HH_HL),
+      lhLl: Boolean(p.LH_LL),
+      bullAlign: Boolean(p.bull_align),
+      bearAlign: Boolean(p.bear_align),
+      price,
+      ema21: p.ema21 || 0,
+      supportiveFlow,
+      cvdMixed: Boolean(w.cvd_mixed),
+      exitAction: exitEvidence.action,
+   });
+   if (hitAndRun.shouldHitAndRunExit) {
+      const reasonLabel =
+         hitAndRun.reasonCode === "RANGE_SCALP_TARGET"
+            ? "Hit & Run Scalp Exit (Range)"
+            : hitAndRun.reasonCode === "RUNNER_FADE_PROTECT"
+            ? "Hit & Run Runner Bank"
+            : "Hit & Run Doubtful Continuation Exit";
+      addLog(`⚡ [HIT & RUN - اضرب واهرب] ${t.symbol} ${t.direction} | ${hitAndRun.reason}`, "success");
+      closeTradeFull(t, reasonLabel);
+      return;
+   }
+
+   let trailDist = p.atr14 * (p.rvol > 1.5 ? 1.0 : 0.7);
+
+   // 0. PILLAR 1: SOFT RISK REDUCTION AT +0.45R (BREATHING ROOM)
+   // بدلاً من خنق الصفقة وسحب الوقف لنقطة الدخول فوراً عند +0.35R (مما يخرج الصفقة بربح سنتات عند أي تذبذب طبيعي)،
+   // نقوم بتقليص المخاطرة بنسبة 75% عند +0.45R برفع الوقف إلى -0.25R فقط وترك مسافة كافية للوصول للأهداف الكبرى TP1 و TP2!
+   if (!t.micro_banked && profitR >= 0.45) {
+      t.sl = t.direction === "LONG" ? t.entry - (slDist * 0.25) : t.entry + (slDist * 0.25);
+      t.micro_banked = true;
+      addLog(`🛡️ [تأمين تدريجي مرن] ${t.symbol} حقق +${profitR.toFixed(2)}R | تم رفع الوقف لتقليص المخاطرة إلى -0.25R مع إبقاء مساحة للتنفس حتى TP1!`, 'info');
+   }
+
+   // PILLAR 2: TIME-DECAY STAGNATION EXIT (قاعدة الساعة الرملية لركود الزخم بعد 45 دقيقة)
+   const elapsedSeconds = (Date.now() - new Date(t.entryTime).getTime()) / 1000;
+   if (!isTsunamiRunner && !isBenignPullback && !t.a_closed && elapsedSeconds >= 2700) {
+      // 45 minutes without breaking out towards TP1
+      const isStagnant = profitR < 0.30 && profitR > -0.30;
+      const momentumDying = p.rvol < 1.1 || !supportiveFlow;
+      if (isStagnant && momentumDying) {
+         addLog(`⏳ [الركيزة 2: إغلاق الركود الزمني] إغلاق صفقة ${t.symbol} بعد ${(elapsedSeconds/60).toFixed(0)} دقيقة عند ${profitR.toFixed(2)}R لتفادي الانعكاس وتحرير السيولة.`, 'warn');
+         closeTradeFull(t, "Time-Decay Stagnation Cut");
+         return;
+      }
+   }
+
+   // 1. QUICK WIN & BREAKEVEN LOCK (TP1: +0.75R)
+   if (!t.a_closed) {
+      if (profitR >= TP1_R) {
+         closePart(t, "A", t.part_a);
+         // Move SL to Entry + 0.30R (Model B: secures profit floor on remaining 60%)
+         t.sl = t.direction === "LONG" ? t.entry + (slDist * 0.30) : t.entry - (slDist * 0.30);
+         t.a_closed = true; 
+         t.be_done = true;
+         addLog(`🎯 هدف أول (40%) ${t.symbol} | +${TP1_R}R | 🛡️ تم نقل الوقف لمستوى +0.30R (حماية أرباح الكمية المتبقية)`, 'success');
+      }
+   }
+
+   // 2. PROFIT EXPANSION (TP2: +1.80R)
+   if (t.a_closed && !t.b_closed) {
+      if (profitR >= TP2_R) {
+         closePart(t, "B", t.part_b);
+         t.b_closed = true;
+         // Lock in TP1 level as floor profit
+         t.sl = t.direction === "LONG" ? t.entry + (slDist * TP1_R) : t.entry - (slDist * TP1_R);
+         addLog(`🎯 هدف ثانٍ (35%) ${t.symbol} | +${TP2_R}R | تم حجز الأرباح ورفع الوقف لمستوى +${TP1_R}R`, 'success');
+      }
+   }
+
+   // 3. RUNNER EXIT (TP3: +3.50R+ or Trailing)
+   if (t.b_closed && !t.c_closed) {
+      if (t.direction === "LONG") { t.sl = Math.max(t.sl, price - trailDist); }
+      else { t.sl = Math.min(t.sl, price + trailDist); }
+
+      if (profitR >= TP3_R) {
+         closePart(t, "C", t.part_c);
+         t.c_closed = true;
+         addLog(`🏁 هدف ثالث نهائي (25%) ${t.symbol} | +${TP3_R}R صيد الاتجاه بالكامل 🏆`, 'success');
+         closeTradeFull(t, "TP3 Full Target Hit");
+         return;
+      }
+   }
+
+   // Hard SL Hit
+   if (t.direction === "LONG" && price <= t.sl) closeTradeFull(t, t.be_done ? "Breakeven Protected Exit" : "SL Hit");
+   if (t.direction === "SHORT" && price >= t.sl) closeTradeFull(t, t.be_done ? "Breakeven Protected Exit" : "SL Hit");
+}
+
+function bodySize(klines: any[]) { return Math.abs(klines[klines.length-1].close - klines[klines.length-1].open); }
+
+function closePart(t: any, part: string, pct: number) {
+   const size = t.initialPos * pct;
+   t.pos -= size;
+   
+   // Effective exit price with simulated slippage
+   const effectiveExitPrice = t.direction === "LONG"
+      ? t.currentPrice * (1 - slippageRate)
+      : t.currentPrice * (1 + slippageRate);
+
+   const rawPnl = (t.direction === "LONG" ? (effectiveExitPrice - t.entry) : (t.entry - effectiveExitPrice)) * size;
+   const tradeFees = ((t.entry * size) + (effectiveExitPrice * size)) * feeRate;
+   const realizedPnl = rawPnl - tradeFees;
+
+   t.realizedPnl = (t.realizedPnl || 0) + realizedPnl;
+   t.totalFees = (t.totalFees || 0) + tradeFees;
+   virtualBalance += realizedPnl;
+}
+
+function closeTradeFull(t: any, reason: string = "") {
+   if (t.pos > 0) {
+      const effectiveExitPrice = t.direction === "LONG"
+         ? t.currentPrice * (1 - slippageRate)
+         : t.currentPrice * (1 + slippageRate);
+
+      const rawFinalPnl = (t.direction === "LONG" ? (effectiveExitPrice - t.entry) : (t.entry - effectiveExitPrice)) * t.pos;
+      const finalFees = ((t.entry * t.pos) + (effectiveExitPrice * t.pos)) * feeRate;
+      const finalPnl = rawFinalPnl - finalFees;
+
+      t.realizedPnl = (t.realizedPnl || 0) + finalPnl;
+      t.totalFees = (t.totalFees || 0) + finalFees;
+      virtualBalance += finalPnl;
+   }
+
+   t.exitTime = new Date().toISOString();
+   t.exitReason = reason;
+   t.finalPnl = t.realizedPnl || 0;
+   closedTrades.unshift(t);
+   t.pos = 0;
+   todaysStats.count++;
+
+   // Neutral Breakeven threshold: avoid counting fee-friction scratches as distorted losses or false big wins
+   const rThreshold = 0.05;
+   if (t.profitR > rThreshold && t.finalPnl > 0.15) {
+      todaysStats.wins++;
+   } else if (t.profitR < -rThreshold && t.finalPnl < -0.15) {
+      todaysStats.losses++;
+   }
+
+   todaysStats.pnl += t.finalPnl;
+   activeTrades = activeTrades.filter(tr => tr !== t);
+
+   // Anti-Churn Protection: enforce mandatory escalating cooldown and direction lock
+   const isProfitWin = (t.finalPnl > 0.15 && t.profitR > 0.05);
+   setSymbolCooldown(t.symbol, isProfitWin, t.direction);
+   const streak = symbolLossStreak.get(t.symbol) || 0;
+   const cooldownMins = isProfitWin ? 5 : (streak === 1 ? 20 : streak === 2 ? 45 : 120);
+   addLog(`⏳ [مانع الدوران والتكرار - Anti-Churn] تم تفعيل فترة تهدئة ${cooldownMins} دقيقة على ${t.symbol} (خسائر متتالية: ${streak}) لمنع فخاخ التذبذب وحرق الرسوم.`, 'info');
+
+   if (reason) addLog(`🛑 Full Exit ${t.symbol}: ${reason} | Net PnL: $${t.finalPnl.toFixed(2)} (${t.profitR.toFixed(2)}R)`, t.finalPnl >= 0 ? 'success' : 'warn');
+
+   // Record full post-trade diagnostic analysis in Research Logger
+   logTradeDecision(t, {
+      exitPrice: t.currentPrice || t.entry,
+      exitReason: reason || "Manual/Emergency Exit",
+      finalPnl: t.finalPnl,
+      fees: t.totalFees || 0
+   });
+}
+
+// --- SEC 9: MAIN LOOP ---
+export async function runApexLoop() {
+   if (!botActive || isLoopRunning) return;
+
+   isLoopRunning = true;
+   try {
+      resetDailyStatsIfNeeded();
+      await updateDynamicWatchlist();
+      const ctx = await getContext();
+      
+      // Manage open trades FIRST (Always runs, updating fresh mark-to-market prices, exits, and fees)
+      for (const t of activeTrades) {
+         await exitBrain(t, ctx);
+      }
+
+      // Calculate overall Net PnL (Fully consistent mark-to-market across closed & active)
+      let totalFloatingPnl = 0;
+      let totalRealizedPnl = closedTrades.reduce((acc, t) => acc + (t.finalPnl || t.realizedPnl || 0), 0);
+      for (const t of activeTrades) {
+         if (t.pnl) totalFloatingPnl += t.pnl; 
+      }
+      let currentNetPnl = totalRealizedPnl + totalFloatingPnl;
+      
+      if (haltProfitEnabled && currentNetPnl >= haltProfitTarget) {
+         botActive = false;
+         isLoopRunning = false;
+         addLog(`🛑 تحقيق هدف الربح ($${haltProfitTarget})، تم إيقاف الروبوت.`, "success");
+         return;
+      }
+      
+      if (haltLossEnabled && currentNetPnl <= -haltLossTarget) {
+         botActive = false;
+         isLoopRunning = false;
+         addLog(`🛑 الوصول لحد الخسارة المحدد ($${haltLossTarget})، تم إيقاف الروبوت.`, "error");
+         return;
+      }
+
+      // Daily Loss Limit Protection (4% of initial balance, including floating PnL)
+      const dailyLossLimit = initialVirtualBalance * MAX_DAILY_LOSS;
+      let openFloatingPnl = 0;
+      for (const t of activeTrades) {
+         if (t.pnl) openFloatingPnl += t.pnl;
+      }
+      const totalDailyPnl = todaysStats.pnl + openFloatingPnl;
+
+      if (totalDailyPnl <= -dailyLossLimit) {
+         addLog(`🛑 DAILY LOSS LIMIT REACHED: إجمالي خسارة اليوم (محققة + عائمة) $${totalDailyPnl.toFixed(2)} بلغت الحد الأقصى -$${dailyLossLimit.toFixed(2)} (4%). تم منع فتح صفقات جديدة لهذا اليوم مع استمرار إدارة الصفقات المفتوحة.`, "error");
+         isLoopRunning = false;
+         return; // Only skip scanning and new trade entry for this cycle, keeping bot active to manage existing trades!
+      }
+
+      // BTC is a context variable only. It must not veto an independently confirmed violent Futures move in an altcoin.
+      if (ctx.btc_whipsaw || ctx.btc_dump || ctx.btc_pump) {
+         addLog(`🌐 BTC context noted (whipsaw=${Boolean(ctx.btc_whipsaw)}, dump=${Boolean(ctx.btc_dump)}, pump=${Boolean(ctx.btc_pump)}); independent Futures wave signals remain eligible.`, "info");
+      }
+
+      // Capacity check: If freeTradeSlotEnabled, trades at Breakeven (zero risk) don't block new opportunities
+      const canOpenMore = () => {
+         const currentRisked = activeTrades.filter(t => !t.be_done).length;
+         if (freeTradeSlotEnabled) {
+            return currentRisked < maxOpenTradesConfig && activeTrades.length < (maxOpenTradesConfig + 2);
+         }
+         return activeTrades.length < maxOpenTradesConfig;
+      };
+
+      if (!canOpenMore()) {
+         isLoopRunning = false;
+         return;
+      }
+
+      // Check Libya Schedule before opening new trades
+      if (!isLibyaTradingAllowed()) {
+         isLoopRunning = false;
+         return;
+      }
+
+      // ═══ STAGE 1: PRIORITY HOT MOMENTUM QUEUE (Checked Every 15 Seconds) ═══
+      // Examines top active movers & crypto majors instantly to catch breakout candle inception
+      const hotCandidates = Array.from(new Set([...getFuturesWaveCandidates(Date.now()), ...HOT_WATCHLIST]))
+         .filter(sym => !activeTrades.some(t => t.symbol === sym) && !isSymbolInCooldown(sym));
+      const hotChunkSize = 5;
+      for (let i = 0; i < hotCandidates.length; i += hotChunkSize) {
+         if (!canOpenMore()) break;
+         const chunk = hotCandidates.slice(i, i + hotChunkSize);
+         const promises = chunk.map(async (sym: string) => {
+            if (activeTrades.some(t => t.symbol === sym)) return null;
+            try {
+               const dec = await evaluateInstitutionalEntry(sym, ctx);
+               return { sym, dec };
+            } catch {
+               return null;
+            }
+         });
+
+         const results = await Promise.allSettled(promises);
+         for (const res of results) {
+            if (res.status === "fulfilled" && res.value) {
+               const { sym, dec } = res.value;
+               if (!canOpenMore()) break;
+               if (activeTrades.some(t => t.symbol === sym)) continue;
+               if (dec.signal === "LONG" || dec.signal === "SHORT") {
+                  executeTrade(sym, dec);
+               }
+            }
+         }
+      }
+
+      // If available capacity was filled by hot momentum mover, end cycle
+      if (!canOpenMore()) {
+         isLoopRunning = false;
+         return;
+      }
+
+      // ═══ STAGE 2: BROADER UNIVERSE ROTATION (Round-Robin Batch) ═══
+      if (currentBatchIndex >= WATCHLIST.length) {
+         currentBatchIndex = 0;
+      }
+
+      const batchSize = scanBatchSize;
+      const endBatchIndex = Math.min(currentBatchIndex + batchSize, WATCHLIST.length);
+      const batchSymbols = WATCHLIST.slice(currentBatchIndex, endBatchIndex)
+         .filter(sym => !hotCandidates.includes(sym) && !isSymbolInCooldown(sym));
+      
+      // Advance index for next run
+      currentBatchIndex = endBatchIndex;
+      if (currentBatchIndex >= WATCHLIST.length) {
+         currentBatchIndex = 0; // Reset
+      }
+
+      // Process batch symbols in fast concurrent chunks of 5
+      const chunkSize = 5;
+      for (let i = 0; i < batchSymbols.length; i += chunkSize) {
+         if (!canOpenMore()) break;
+         const chunk = batchSymbols.slice(i, i + chunkSize);
+         const promises = chunk.map(async (sym: string) => {
+            if (activeTrades.some(t => t.symbol === sym)) return null;
+            try {
+               const dec = await evaluateInstitutionalEntry(sym, ctx);
+               return { sym, dec };
+            } catch {
+               return null;
+            }
+         });
+
+         const results = await Promise.allSettled(promises);
+         for (const res of results) {
+            if (res.status === "fulfilled" && res.value) {
+               const { sym, dec } = res.value;
+               if (!canOpenMore()) break;
+               if (activeTrades.some(t => t.symbol === sym)) continue;
+               if (dec.signal === "LONG" || dec.signal === "SHORT") {
+                  executeTrade(sym, dec);
+               }
+            }
+         }
+      }
+   } catch (e: any) {
+      addLog(`Loop Error: ${e.message}`, "error");
+   } finally {
+      isLoopRunning = false;
+   }
+}
+
+export function startEngine() {
+   if (watcherInterval) clearInterval(watcherInterval);
+   watcherInterval = setInterval(runApexLoop, 15 * 1000); // Check every 15 seconds for ultra-responsive breakout inception
+   runApexLoop();
+   addLog("Apex Predator Engine Started with Fast Momentum Scanner (15s Cadence) & Pullback Sniper", "success");
 }

@@ -1,13 +1,6 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import { RefreshCw, Activity, Target, TrendingUp, Swords, Play, Square, Terminal, LayoutDashboard, FileText, Settings as SettingsIcon, Save, Download, Database } from 'lucide-react';
 
-const entryBlockDescriptions: Record<string,string> = {
-  BOT_PAUSED:'المحرك متوقف',OUTSIDE_TRADING_HOURS:'خارج وقت التداول',
-  PAPER_ARCHIVE_PENDING:'انتظار أرشفة دورة PAPER',INVALID_ACCOUNT_BALANCE:'رصيد الحساب غير صالح',MAX_CONCURRENT_TRADES:'بلوغ الحد الأقصى للصفقات',
-  DAILY_LOSS_LIMIT:'بلوغ حد خسارة الحساب اليومي',ACCOUNT_PROFIT_HALT:'إيقاف الربح التراكمي مفعل',
-  ACCOUNT_LOSS_HALT:'إيقاف الخسارة التراكمية مفعل',
-  INSUFFICIENT_RISK_BUDGET:'ميزانية المخاطرة المتاحة أقل من الحد المطلوب للدخول'
-};
 export const PredatorDashboard: React.FC = () => {
   const [stats, setStats] = useState<any>(null);
   const [trades, setTrades] = useState<any[]>([]);
@@ -25,20 +18,21 @@ export const PredatorDashboard: React.FC = () => {
   const [haltProfitTarget, setHaltProfitTarget] = useState('150');
   const [haltLossEnabled, setHaltLossEnabled] = useState(false);
   const [haltLossTarget, setHaltLossTarget] = useState('50');
-  const [scanBatchSize, setScanBatchSize] = useState('0');
+  const [smartBtcHoldEnabled, setSmartBtcHoldEnabled] = useState(true);
+  const [btcVolThresholdStr, setBtcVolThresholdStr] = useState('0.80');
+  const [slAtrMultiplier, setSlAtrMultiplier] = useState('1.3');
+  const [geniusMode, setGeniusMode] = useState(true);
+  const [pullbackSniperEnabled, setPullbackSniperEnabled] = useState(true);
+  const [freeTradeSlotEnabled, setFreeTradeSlotEnabled] = useState(true);
+  const [scanBatchSize, setScanBatchSize] = useState('25');
   const [feeRateInput, setFeeRateInput] = useState('0.0004');
   const [slippageRateInput, setSlippageRateInput] = useState('0.0002');
-  const [liveWebsocketEnabled, setLiveWebsocketEnabled] = useState(true);
+  const [scheduleEnabled, setScheduleEnabled] = useState(true);
+  const [libyaOpen1, setLibyaOpen1] = useState('10');
+  const [libyaClose1, setLibyaClose1] = useState('14');
+  const [libyaOpen2, setLibyaOpen2] = useState('15.5');
+  const [libyaClose2, setLibyaClose2] = useState('18');
   const [isSavingConfig, setIsSavingConfig] = useState(false);
-  const [tradingMode, setTradingMode] = useState<'SCHEDULED' | 'ALWAYS'>('SCHEDULED');
-  const [tradingStart, setTradingStart] = useState('18:00');
-  const [tradingEnd, setTradingEnd] = useState('02:00');
-  const [configError, setConfigError] = useState('');
-  const [archiveOnUpdate,setArchiveOnUpdate]=useState(true);
-  const [archiveMessage,setArchiveMessage]=useState('');
-  const [archivedRuns,setArchivedRuns]=useState<any[]>([]);
-  const [resetBusy,setResetBusy]=useState(false);
-  const tradingSettingsDirty = useRef(false);
 
   useEffect(() => {
     fetchData();
@@ -61,23 +55,27 @@ export const PredatorDashboard: React.FC = () => {
       if (statsRes.ok) {
         const data = await safeJson(statsRes);
         setStats(data);
-        if (document.activeElement?.tagName !== 'INPUT' && !tradingSettingsDirty.current) {
-            if (data.strategySettings?.tradingSchedule) {
-                setTradingMode(data.strategySettings.tradingSchedule.mode);
-                setTradingStart(data.strategySettings.tradingSchedule.startLocal);
-                setTradingEnd(data.strategySettings.tradingSchedule.endLocal);
-            }
+        if (document.activeElement?.tagName !== 'INPUT') {
             setBalanceInput(data.initialBalance?.toString() || '1000');
             setMaxTradesInput(data.maxOpenTrades?.toString() || '3');
             if (data.haltProfitTarget !== undefined) setHaltProfitTarget(data.haltProfitTarget.toString());
             if (data.haltProfitEnabled !== undefined) setHaltProfitEnabled(data.haltProfitEnabled);
             if (data.haltLossTarget !== undefined) setHaltLossTarget(data.haltLossTarget.toString());
             if (data.haltLossEnabled !== undefined) setHaltLossEnabled(data.haltLossEnabled);
+            if (data.smartBtcHoldEnabled !== undefined) setSmartBtcHoldEnabled(data.smartBtcHoldEnabled);
+            if (data.btcVolThresholdStr !== undefined) setBtcVolThresholdStr(data.btcVolThresholdStr);
+            if (data.slAtrMultiplier !== undefined) setSlAtrMultiplier(data.slAtrMultiplier.toString());
+            if (data.geniusMode !== undefined) setGeniusMode(data.geniusMode);
+            if (data.pullbackSniperEnabled !== undefined) setPullbackSniperEnabled(data.pullbackSniperEnabled);
+            if (data.freeTradeSlotEnabled !== undefined) setFreeTradeSlotEnabled(data.freeTradeSlotEnabled);
             if (data.scanBatchSize !== undefined) setScanBatchSize(data.scanBatchSize.toString());
             if (data.feeRate !== undefined) setFeeRateInput(data.feeRate.toString());
             if (data.slippageRate !== undefined) setSlippageRateInput(data.slippageRate.toString());
-            if(typeof data.paperRun?.archiveOnUpdate==='boolean')setArchiveOnUpdate(data.paperRun.archiveOnUpdate);
-            if (typeof data.liveWebsocketEnabled === 'boolean') setLiveWebsocketEnabled(data.liveWebsocketEnabled);
+            if (data.scheduleEnabled !== undefined) setScheduleEnabled(data.scheduleEnabled);
+            if (data.libyaOpen1 !== undefined) setLibyaOpen1(data.libyaOpen1.toString());
+            if (data.libyaClose1 !== undefined) setLibyaClose1(data.libyaClose1.toString());
+            if (data.libyaOpen2 !== undefined) setLibyaOpen2(data.libyaOpen2.toString());
+            if (data.libyaClose2 !== undefined) setLibyaClose2(data.libyaClose2.toString());
         }
       }
       const tradesRes = await fetch('/api/trades/active');
@@ -115,9 +113,8 @@ export const PredatorDashboard: React.FC = () => {
 
   const saveConfig = async () => {
       setIsSavingConfig(true);
-      setConfigError('');
       try {
-          const result = await fetch('/api/predator/config', {
+          await fetch('/api/predator/config', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
@@ -127,34 +124,29 @@ export const PredatorDashboard: React.FC = () => {
                   haltProfitTarget: Number(haltProfitTarget),
                   haltLossEnabled,
                   haltLossTarget: Number(haltLossTarget),
+                  smartBtcHoldEnabled,
+                  btcVolThresholdStr,
+                  slAtrMultiplier: Number(slAtrMultiplier),
+                  geniusMode,
+                  pullbackSniperEnabled,
+                  freeTradeSlotEnabled,
                   scanBatchSize: Number(scanBatchSize),
                   feeRate: Number(feeRateInput),
                   slippageRate: Number(slippageRateInput),
-                  tradingSchedule: {mode: tradingMode, startLocal: tradingStart, endLocal: tradingEnd},
-                  liveWebsocketEnabled,
-                  archiveOnUpdate,
+                  scheduleEnabled,
+                  libyaOpen1: Number(libyaOpen1),
+                  libyaClose1: Number(libyaClose1),
+                  libyaOpen2: Number(libyaOpen2),
+                  libyaClose2: Number(libyaClose2),
               })
           });
-          if (!result.ok) {
-              const data = await safeJson(result).catch(() => ({message:'تعذر حفظ الإعدادات'}));
-              throw new Error(data.message || 'تعذر حفظ الإعدادات');
-          }
-          tradingSettingsDirty.current = false;
           await fetchData();
       } catch (e) {
           console.error(e);
-          setConfigError(e instanceof Error ? e.message : 'تعذر حفظ الإعدادات');
       }
       setIsSavingConfig(false);
   };
 
-  const archiveAndReset=async()=>{
-    if(!window.confirm('أرشفة دورة PAPER الحالية وبدء دورة جديدة بنفس رأس المال؟ الصفقات المفتوحة ستغلق بشكل طبيعي أولاً.'))return;
-    setResetBusy(true);setArchiveMessage('');
-    try{const res=await fetch('/api/predator/reset',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirm:'ARCHIVE_AND_RESET',expectedRunId:stats?.paperRun?.id??null})});const data=await safeJson(res);if(!res.ok)throw Error(data.message||'تعذر الأرشفة');setArchiveMessage(data.pending?'تم طلب الأرشفة؛ سيتم التنفيذ بعد انتهاء الصفقات والمسح الجاري':'تمت الأرشفة وبدأت دورة جديدة');await fetchData();}
-    catch(e:any){setArchiveMessage(e.message||'تعذر الأرشفة');}finally{setResetBusy(false);}
-  };
-  const loadArchivedRuns=async()=>{try{const res=await fetch('/api/paper/runs');if(res.ok)setArchivedRuns((await safeJson(res)).runs||[]);}catch{}};
   const renderRuleStat = (name: string, stat: any) => {
     if (!stat) return null;
     const total = stat.passed + stat.failed;
@@ -215,9 +207,6 @@ export const PredatorDashboard: React.FC = () => {
                             {t.direction}
                          </span>
                          <span className="bg-slate-800 text-slate-300 text-[10px] px-2 py-0.5 rounded shadow-sm">{t.grade}</span>
-                         {isClosed && <span className="bg-slate-800 text-blue-300 text-[10px] px-2 py-0.5 rounded">
-                           {t.strategyRevision === 'BEAST_FLOW_DIVERGENCE_B_1H_V1_PAPER' ? 'FLOW 1h' : 'محرك سابق'}
-                         </span>}
                          {t.setupLabel && (
                             <span className="bg-blue-950/80 text-blue-300 border border-blue-500/40 text-[10px] px-2 py-0.5 rounded font-bold">
                                {t.setupLabel}
@@ -353,35 +342,6 @@ export const PredatorDashboard: React.FC = () => {
          </div>
        </div>
 
-       {stats?.entryReadiness && (
-         <div className={`rounded-xl border p-4 space-y-2 ${stats.entryReadiness.canOpenTrade ? 'border-emerald-800/60 bg-slate-900' : 'border-amber-700/60 bg-slate-900'}`} dir="rtl">
-           <div className="flex flex-wrap justify-between items-center gap-2">
-             <strong className={stats.entryReadiness.canOpenTrade ? 'text-emerald-400 text-sm' : 'text-amber-400 text-sm'}>
-               {stats.entryReadiness.canOpenTrade ? 'بوابة الدخول متاحة — بعد استيفاء شروط السوق' : 'بوابة الدخول محظورة'}
-             </strong>
-             <span className="text-xs text-slate-400 font-mono" dir="ltr">FLOW DIVERGENCE B PAPER · 1h · 1.2R TP · 4% daily limit</span>
-           </div>
-           {!stats.entryReadiness.canOpenTrade && (
-             <p className="text-sm text-amber-200">
-               {stats.entryReadiness.blockedReasons.map((r:string)=>entryBlockDescriptions[r] || r).join('، ')}
-             </p>
-           )}
-           <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-slate-300">
-             <span>ميزانية المخاطرة المتبقية: <strong dir="ltr">${Number(stats.entryReadiness.dailyRiskBudget).toFixed(2)}</strong></span>
-             <span>المتاح للصفقة: <strong dir="ltr">${Number(stats.entryReadiness.maxNewRiskDollars).toFixed(2)}</strong></span>
-             <span>الحد الأدنى للدخول: <strong dir="ltr">${Number(stats.entryReadiness.minNewRiskDollars).toFixed(2)}</strong></span>
-             <span>نتيجة الحساب اليوم: <strong dir="ltr">${Number(stats.entryReadiness.dailyPnl).toFixed(2)}</strong></span>
-           </div>
-           {stats.strategyPerformance && (
-             <p className="text-xs text-slate-400">
-               صفقات FLOW المغلقة: {stats.strategyPerformance.v4ClosedCount} (صافي ${Number(stats.strategyPerformance.v4ClosedPnl).toFixed(2)})؛
-               الصفقات السابقة: {stats.strategyPerformance.legacyClosedCount} (صافي ${Number(stats.strategyPerformance.legacyClosedPnl).toFixed(2)}).
-               الرصيد الكلي يشمل نتائج المحركين، دون حذف أي صفقة.
-             </p>
-           )}
-         </div>
-       )}
-
        {/* Tabs Navigation */}
        <div className="flex border-b border-slate-800 gap-6 overflow-x-auto custom-scrollbar pb-1">
           <button 
@@ -407,109 +367,246 @@ export const PredatorDashboard: React.FC = () => {
        {/* Settings Tab */}
        {activeTab === 'SETTINGS' && (
           <div className="space-y-6 animate-in fade-in zoom-in-95 duration-200">
-             <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-5">
-                <h2 className="text-lg text-white font-bold flex gap-2 items-center">
-                   <SettingsIcon className="w-5 h-5 text-blue-400"/> إعدادات المحرك الجديد فقط
+             <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 shadow-[0_0_15px_rgba(59,130,246,0.05)]">
+                <h2 className="text-lg text-white font-bold mb-6 flex gap-2 items-center">
+                   <SettingsIcon className="w-5 h-5 text-blue-400"/> إعدادات رأس المال والمخاطر
                 </h2>
-                <p className="text-sm text-slate-300 leading-relaxed">
-                   محرك FLOW DIVERGENCE B: شمعة ساعة مغلقة، تدفق 3 ساعات، قوة نسبية، وقف 2.5 ATR وهدف 1.2R أو خروج بعد 4 ساعات.
-                   يتم رفض الدخول في حال ضعف السيولة أو ارتفاع التكلفة أو تغير الاتجاه. المخاطرة المستهدفة 0.35% لكل صفقة PAPER.
-                   التداول الافتراضي طوال اليوم، ولا توجد ضمانة للربحية قبل اختبارات مستقلة.
-                </p>
-                <p className="text-xs text-amber-400">التداول ورقي (Paper) فقط. الوقت يتحكم في فتح الصفقات الجديدة، وتستمر حماية وإغلاق الصفقات المفتوحة خارج النافذة.</p>
-                <div className="border border-slate-700 rounded-lg p-4 space-y-2">
-                   <label className="flex items-center gap-3 text-sm text-white font-semibold">
-                     <input type="checkbox" checked={liveWebsocketEnabled}
-                       onChange={e=>{tradingSettingsDirty.current=true;setLiveWebsocketEnabled(e.target.checked);}}/>
-                     استعمال WebSocket الحي في قرارات التداول — مفعّل افتراضياً
-                   </label>
-                   <p className="text-xs text-slate-400">
-                     عند التشغيل: تُرصد بيانات السوق اللحظية ودفتر الأوامر وOI للمراجعة.
-                     لا تغيّر المراقبة المؤسساتية قواعد دخول أو خروج FLOW المثبتة في المحاكاة.
-                     عند الإيقاف: لا تؤثر بيانات WebSocket على الدخول أو الخروج، وتبقى قواعد السعر وREST والوقف والأهداف كما كانت.
-                   </p>
-                   <p className="text-xs text-sky-400">
-                     الحالة: {stats?.institutionalMonitor?.connected ? 'متصل' : 'غير متصل'}
-                     {' | '}تأكيد الاشتراكات: {stats?.institutionalMonitor?.subscriptionAcks ?? 0}
-                     {' | '}رسائل aggTrade: {stats?.institutionalMonitor?.aggTradeEvents ?? 0}
-                     {' | '}أخطاء الاشتراك: {stats?.institutionalMonitor?.subscriptionErrors ?? 0}
-                   </p>
-                   <p className="text-xs text-amber-400">
-                     التغيير يسري عند حفظ الإعدادات، ويعود الخيار إلى الافتراضي (مفعّل) عند إعادة تشغيل السيرفر؛ حالة الإعدادات غير محفوظة بتخزين دائم.
-                   </p>
+                
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 mb-6">
+                   <div className="space-y-2">
+                       <label className="text-sm text-slate-300 font-semibold block">الرصيد الافتراضي الأولي ($)</label>
+                       <p className="text-xs text-slate-500 mb-2">إعادة تعيين الرصيد التجريبي (سيتم تطبيقه إذا لم يكن هناك صفقات مغلقة بعد)</p>
+                       <input 
+                         type="number" 
+                         value={balanceInput}
+                         onChange={(e) => setBalanceInput(e.target.value)}
+                         className="w-full bg-slate-950 border border-slate-700 rounded-lg p-3 text-white font-mono focus:border-blue-500 focus:outline-none transition-colors"
+                       />
+                   </div>
+                   <div className="space-y-2">
+                       <label className="text-sm text-slate-300 font-semibold block">الحد الأقصى للصفقات المفتوحة</label>
+                       <p className="text-xs text-slate-500 mb-2">كم عدد الصفقات التي يمكن أن يفتحها الروبوت في نفس الوقت</p>
+                       <input 
+                         type="number" 
+                         value={maxTradesInput}
+                         onChange={(e) => setMaxTradesInput(e.target.value)}
+                         className="w-full bg-slate-950 border border-slate-700 rounded-lg p-3 text-white font-mono focus:border-blue-500 focus:outline-none transition-colors"
+                       />
+                   </div>
                 </div>
-                <div className="border border-slate-700 rounded-lg p-4 space-y-3">
-                   <label className="block text-sm font-bold text-white">وقت فتح الصفقات
-                      <select value={tradingMode} onChange={e => {tradingSettingsDirty.current = true; setTradingMode(e.target.value as 'SCHEDULED'|'ALWAYS');}}
-                        className="mt-2 w-full bg-slate-950 border border-slate-700 rounded p-2 text-white">
-                         <option value="SCHEDULED">توقيت محدد (الافتراضي: 18:00–02:00)</option>
-                         <option value="ALWAYS">طوال اليوم 24/7</option>
-                      </select>
-                   </label>
-                   {tradingMode === 'SCHEDULED' && (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                         <label className="text-sm text-slate-300">وقت البدء — بتوقيت ليبيا
-                            <input type="time" value={tradingStart} onChange={e => {tradingSettingsDirty.current = true; setTradingStart(e.target.value);}}
-                              className="mt-2 w-full bg-slate-950 border border-slate-700 rounded p-2 text-white"/>
-                         </label>
-                         <label className="text-sm text-slate-300">وقت التوقف عن فتح صفقات جديدة — بتوقيت ليبيا
-                            <input type="time" value={tradingEnd} onChange={e => {tradingSettingsDirty.current = true; setTradingEnd(e.target.value);}}
-                              className="mt-2 w-full bg-slate-950 border border-slate-700 rounded p-2 text-white"/>
-                         </label>
-                      </div>
-                   )}
-                   <p className="text-xs text-slate-400">يمكن عبور منتصف الليل (مثل 18:00–02:00). وقت النهاية غير مشمول. التغيير يسري فور الحفظ.</p>
+
+                 <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 shadow-[0_0_15px_rgba(59,130,246,0.05)] mb-6">
+                 <h2 className="text-lg text-white font-bold mb-6 flex gap-2 items-center">
+                    <Target className="w-5 h-5 text-emerald-400"/> إعدادات إيقاف الروبوت الذاتي والذكاء الاصطناعي
+                 </h2>
+                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 mb-6 pt-4 border-t border-slate-800/50">
+                    <div className="space-y-3 bg-slate-950 p-4 rounded-xl border border-slate-800/80">
+                        <label className="flex items-center gap-3 cursor-pointer">
+                            <input 
+                               type="checkbox" 
+                               checked={haltProfitEnabled}
+                               onChange={(e) => setHaltProfitEnabled(e.target.checked)}
+                               className="w-5 h-5 accent-emerald-500 bg-slate-800 border-slate-700 rounded focus:ring-emerald-500 focus:ring-offset-slate-900" 
+                            />
+                            <span className="text-sm text-slate-200 font-bold">إيقاف الروبوت عند تحقيق ربح محدد</span>
+                        </label>
+                        <div className={`transition-opacity duration-300 ${haltProfitEnabled ? 'opacity-100' : 'opacity-40 pointer-events-none'}`}>
+                            <p className="text-[11px] text-slate-500 mb-2">سيتم إيقاف تشغيل الروبوت تلقائياً إذا وصل صافي الربح التراكمي إلى هذا الرقم ($)</p>
+                            <input 
+                              type="number" 
+                              value={haltProfitTarget}
+                              onChange={(e) => setHaltProfitTarget(e.target.value)}
+                              disabled={!haltProfitEnabled}
+                              className="w-full bg-slate-900 border border-emerald-900/50 focus:border-emerald-500 rounded-lg p-2 text-emerald-100 font-mono focus:outline-none"
+                            />
+                        </div>
+                    </div>
+
+                    <div className="space-y-3 bg-slate-950 p-4 rounded-xl border border-slate-800/80">
+                        <label className="flex items-center gap-3 cursor-pointer">
+                            <input 
+                               type="checkbox" 
+                               checked={haltLossEnabled}
+                               onChange={(e) => setHaltLossEnabled(e.target.checked)}
+                               className="w-5 h-5 accent-rose-500 bg-slate-800 border-slate-700 rounded focus:ring-rose-500 focus:ring-offset-slate-900" 
+                            />
+                            <span className="text-sm text-slate-200 font-bold">إيقاف الروبوت عند الوصول لخسارة محددة</span>
+                        </label>
+                        <div className={`transition-opacity duration-300 ${haltLossEnabled ? 'opacity-100' : 'opacity-40 pointer-events-none'}`}>
+                            <p className="text-[11px] text-slate-500 mb-2">سيتم إيقاف التشغيل كإجراء وقائي إذا وصل صافي الخسارة التراكمي لهذا الرقم ($)</p>
+                            <input 
+                              type="number" 
+                              value={haltLossTarget}
+                              onChange={(e) => setHaltLossTarget(e.target.value)}
+                              disabled={!haltLossEnabled}
+                              className="w-full bg-slate-900 border border-rose-900/50 focus:border-rose-500 rounded-lg p-2 text-rose-100 font-mono focus:outline-none"
+                            />
+                        </div>
+                    </div>
+                 </div>
+
+                 <div className="bg-slate-950 p-4 rounded-xl border border-slate-800/80 mt-2">
+                    <label className="flex items-start sm:items-center gap-3 cursor-pointer">
+                        <input 
+                           type="checkbox" 
+                           checked={smartBtcHoldEnabled}
+                           onChange={(e) => setSmartBtcHoldEnabled(e.target.checked)}
+                           className="w-5 h-5 mt-1 sm:mt-0 accent-blue-500 shrink-0 bg-slate-800 border-slate-700 rounded focus:ring-blue-500 focus:ring-offset-slate-900" 
+                        />
+                        <div>
+                           <span className="text-sm text-slate-200 font-bold block mb-1">الاحتفاظ الذكي مع اتجاه البيتكوين (Smart Hold)</span>
+                           <span className="text-[11px] text-slate-400 block leading-relaxed">
+                              عند تفعيل هذا الخيار، سيقوم الروبوت بتجاهل إشارات الخروج الطارئة (Emergency Exits) الناجمة عن تخبط السوق إذا كانت اتجاهات الصفقات المفتوحة موازية لحركة البيتكوين، لتجنب الخروج المبكر من الصفقات الرابحة فقط بسبب تذبذب البيتكوين المؤقت.
+                           </span>
+                        </div>
+                    </label>
+                 </div>
+
+                 <div className="bg-slate-950 p-4 rounded-xl border border-slate-800/80 mt-2">
+                    <div>
+                        <span className="text-sm text-slate-200 font-bold block mb-1">نسبة التذبذب العنيف للبيتكوين (%)</span>
+                        <span className="text-[11px] text-slate-400 block leading-relaxed mb-3">
+                            إذا تحرك البيتكوين بنسبة فجائية (خلال ربع ساعة) تفوق هذه النسبة المئوية المحددة، سيعتبره الروبوت تذبذب طارئ (BTC Chaos) وقد يقوم بإيقاف الصفقات وإلغاء عمليات الفحص لضمان الأمان.
+                        </span>
+                        <input 
+                            type="number" 
+                            step="0.05"
+                            min="0.10"
+                            value={btcVolThresholdStr}
+                            onChange={(e) => setBtcVolThresholdStr(e.target.value)}
+                            className="w-full sm:w-1/2 bg-slate-900 border border-slate-700 focus:border-blue-500 rounded-lg p-2 text-slate-200 font-mono focus:outline-none"
+                        />
+                    </div>
+                 </div>
+
+                 
+                 <div className="bg-slate-950 p-4 rounded-xl border border-blue-500/50 mt-2 shadow-[0_0_15px_rgba(59,130,246,0.15)]">
+                    <label className="flex items-start sm:items-center gap-3 cursor-pointer">
+                        <input 
+                           type="checkbox" 
+                           checked={geniusMode}
+                           onChange={(e) => setGeniusMode(e.target.checked)}
+                           className="w-5 h-5 mt-1 sm:mt-0 accent-blue-500 shrink-0 bg-slate-800 border-slate-700 rounded focus:ring-blue-500" 
+                        />
+                        <div>
+                           <span className="text-sm text-blue-400 font-bold block mb-1">🤖 وضع العبقرية (Genius Mode)</span>
+                           <span className="text-[11px] text-slate-400 block leading-relaxed">
+                               يحد من الصفقات الخاسرة برفع معايير الدخول (فقط 🥈 أو 💎)، مع تأمين الصفقة وقاع الأرباح عند +0.30R بعد تحقيق الهدف الأول (+0.75R)، وفلترة الأسواق المتقلبة.
+                           </span>
+                        </div>
+                    </label>
+                 </div>
+<div className="bg-slate-950 p-4 rounded-xl border border-slate-800/80 mt-2">
+                    <label className="text-sm text-slate-200 font-bold block mb-1">مضاعف الـ ATR لوقف الخسارة (SL ATR Multiplier)</label>
+                    <span className="text-[11px] text-slate-400 block leading-relaxed mb-3">
+                        يحدد مسافة وقف الخسارة بناءً على مؤشر الـ ATR. القيمة الافتراضية 1.5. كلما زادت القيمة كلما زادت مسافة وقف الخسارة (أكثر أماناً من التذبذبات ولكن يزيد حجم المخاطرة).
+                    </span>
+                    <input 
+                        type="number" 
+                        step="0.1"
+                        min="0.1"
+                        value={slAtrMultiplier}
+                        onChange={(e) => setSlAtrMultiplier(e.target.value)}
+                        className="w-full sm:w-1/2 bg-slate-900 border border-slate-700 focus:border-blue-500 rounded-lg p-2 text-slate-200 font-mono focus:outline-none"
+                    />
+                 </div>
+
+                 <div className="bg-slate-950 p-4 rounded-xl border border-slate-800/80 mt-2">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div className="space-y-1">
+                            <label className="text-sm text-amber-400 font-bold block">نسبة رسوم المنصة (Trading Fee Rate)</label>
+                            <span className="text-[11px] text-slate-400 block leading-relaxed">
+                                القيمة الافتراضية 0.0004 (0.04% كـ Taker في بينانس). تخصم بدقة عند الدخول والخروج لمحاكاة واقعية.
+                            </span>
+                            <input 
+                                type="number" 
+                                step="0.0001"
+                                min="0"
+                                value={feeRateInput}
+                                onChange={(e) => setFeeRateInput(e.target.value)}
+                                className="w-full bg-slate-900 border border-slate-700 focus:border-amber-500 rounded-lg p-2 text-slate-200 font-mono focus:outline-none"
+                            />
+                        </div>
+                        <div className="space-y-1">
+                            <label className="text-sm text-purple-400 font-bold block">الانزلاق السعري التقديري (Slippage Rate)</label>
+                            <span className="text-[11px] text-slate-400 block leading-relaxed">
+                                القيمة الافتراضية 0.0002 (0.02% انزلاق سعري). يضمن عدم تضخيم الأرباح في الحركات السريعة.
+                            </span>
+                            <input 
+                                type="number" 
+                                step="0.0001"
+                                min="0"
+                                value={slippageRateInput}
+                                onChange={(e) => setSlippageRateInput(e.target.value)}
+                                className="w-full bg-slate-900 border border-slate-700 focus:border-purple-500 rounded-lg p-2 text-slate-200 font-mono focus:outline-none"
+                            />
+                        </div>
+                    </div>
+                 </div>
+
+                 <div className="bg-slate-950 p-4 rounded-xl border border-slate-800/80 mt-2">
+                    <label className="flex items-start sm:items-center gap-3 cursor-pointer mb-4">
+                        <input 
+                           type="checkbox" 
+                           checked={scheduleEnabled}
+                           onChange={(e) => setScheduleEnabled(e.target.checked)}
+                           className="w-5 h-5 mt-1 sm:mt-0 accent-blue-500 shrink-0 bg-slate-800 border-slate-700 rounded focus:ring-blue-500 focus:ring-offset-slate-900" 
+                        />
+                        <div>
+                           <span className="text-sm text-slate-200 font-bold block mb-1">تفعيل نظام جدولة التداول (توقيت ليبيا)</span>
+                           <span className="text-[11px] text-slate-400 block leading-relaxed">
+                               عند التفعيل، سيقوم الروبوت بفتح صفقات جديدة فقط خلال الفترات المحددة بالأسفل (الرجاء ادخال التوقيت بنظام 24 ساعة، مثلاً 15.5 يعني 3:30 عصراً). الصفقات المفتوحة مسبقاً ستستمر وتدار بشكل طبيعي حتى خارج أوقات العمل.
+                           </span>
+                        </div>
+                    </label>
+
+                    <div className={`grid grid-cols-1 sm:grid-cols-2 gap-4 transition-opacity duration-300 ${scheduleEnabled ? 'opacity-100' : 'opacity-40 pointer-events-none'}`}>
+                        <div className="space-y-2">
+                            <label className="text-xs text-emerald-400 font-bold block">الفترة الأولى - الفتح</label>
+                            <input 
+                                type="number" step="0.5" min="0" max="24"
+                                value={libyaOpen1} onChange={(e) => setLibyaOpen1(e.target.value)}
+                                className="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white font-mono focus:border-emerald-500 focus:outline-none"
+                            />
+                        </div>
+                        <div className="space-y-2">
+                            <label className="text-xs text-rose-400 font-bold block">الفترة الأولى - الإغلاق</label>
+                            <input 
+                                type="number" step="0.5" min="0" max="24"
+                                value={libyaClose1} onChange={(e) => setLibyaClose1(e.target.value)}
+                                className="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white font-mono focus:border-rose-500 focus:outline-none"
+                            />
+                        </div>
+                        <div className="space-y-2">
+                            <label className="text-xs text-emerald-400 font-bold block">الفترة الثانية - الفتح</label>
+                            <input 
+                                type="number" step="0.5" min="0" max="24"
+                                value={libyaOpen2} onChange={(e) => setLibyaOpen2(e.target.value)}
+                                className="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white font-mono focus:border-emerald-500 focus:outline-none"
+                            />
+                        </div>
+                        <div className="space-y-2">
+                            <label className="text-xs text-rose-400 font-bold block">الفترة الثانية - الإغلاق</label>
+                            <input 
+                                type="number" step="0.5" min="0" max="24"
+                                value={libyaClose2} onChange={(e) => setLibyaClose2(e.target.value)}
+                                className="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white font-mono focus:border-rose-500 focus:outline-none"
+                            />
+                        </div>
+                    </div>
+                 </div>
+                 </div>
+
+                <div className="flex justify-end pt-4 border-t border-slate-800">
+                   <button 
+                     onClick={saveConfig}
+                     disabled={isSavingConfig}
+                     className="bg-blue-600 hover:bg-blue-500 text-white px-6 py-2 rounded-lg font-bold flex items-center gap-2 transition"
+                   >
+                     {isSavingConfig ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                     حفظ التغييرات
+                   </button>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                   <label className="text-sm text-slate-300">الرصيد الافتراضي الأولي ($)
-                      <input type="number" min="100" value={balanceInput} onChange={e=>setBalanceInput(e.target.value)}
-                        className="mt-2 w-full bg-slate-950 border border-slate-700 rounded p-2 text-white"/>
-                   </label>
-                   <label className="text-sm text-slate-300">أقصى عدد صفقات مفتوحة (1–10)
-                      <input type="number" min="1" max="10" value={maxTradesInput} onChange={e=>setMaxTradesInput(e.target.value)}
-                        className="mt-2 w-full bg-slate-950 border border-slate-700 rounded p-2 text-white"/>
-                   </label>
-                   <label className="text-sm text-slate-300">حجم دفعة الفحص (0 = تلقائي لفحص جميع العملات)
-                      <input type="number" min="0" max="200" value={scanBatchSize} onChange={e=>setScanBatchSize(e.target.value)}
-                        className="mt-2 w-full bg-slate-950 border border-slate-700 rounded p-2 text-white"/>
-                      <span className="block mt-1 text-xs text-slate-400">الافتراضي 0: تقسيم كل العقود المتاحة على نحو 4 دورات. أي رقم من 5–200 يغيّر سرعة التغطية فقط، ولا يستبعد عملة.</span>
-                   </label>
-                   <label className="text-sm text-slate-300">رسوم التداول
-                      <input type="number" step="0.0001" min="0" value={feeRateInput} onChange={e=>setFeeRateInput(e.target.value)}
-                        className="mt-2 w-full bg-slate-950 border border-slate-700 rounded p-2 text-white"/>
-                   </label>
-                   <label className="text-sm text-slate-300">الانزلاق السعري التقديري
-                      <input type="number" step="0.0001" min="0" value={slippageRateInput} onChange={e=>setSlippageRateInput(e.target.value)}
-                        className="mt-2 w-full bg-slate-950 border border-slate-700 rounded p-2 text-white"/>
-                   </label>
-                </div>
-                <div className="space-y-4 border-t border-slate-700 pt-4">
-                   <label className="flex gap-2 items-center text-sm text-white">
-                      <input type="checkbox" checked={haltProfitEnabled} onChange={e=>setHaltProfitEnabled(e.target.checked)}/>
-                      منع دخول صفقات جديدة عند الوصول لهدف الربح
-                   </label>
-                   <input type="number" min="1" value={haltProfitTarget} onChange={e=>setHaltProfitTarget(e.target.value)}
-                      className="w-full bg-slate-950 border border-slate-700 rounded p-2 text-white"/>
-                   <label className="flex gap-2 items-center text-sm text-white">
-                      <input type="checkbox" checked={haltLossEnabled} onChange={e=>setHaltLossEnabled(e.target.checked)}/>
-                      منع دخول صفقات جديدة عند حد الخسارة
-                   </label>
-                   <input type="number" min="1" value={haltLossTarget} onChange={e=>setHaltLossTarget(e.target.value)}
-                      className="w-full bg-slate-950 border border-slate-700 rounded p-2 text-white"/>
-                </div>
-                <div className="space-y-3 border-t border-slate-700 pt-4">
-                  <h3 className="text-white font-bold">دورات التداول التجريبي والأرشفة</h3>
-                  <label className="flex gap-2 items-center text-sm text-white"><input type="checkbox" checked={archiveOnUpdate} onChange={e=>{tradingSettingsDirty.current=true;setArchiveOnUpdate(e.target.checked);}}/>أرشفة الدورة وبدء دورة جديدة عند نشر تحديث جديد (وليس إعادة التشغيل)</label>
-                  <button disabled={resetBusy||stats?.paperRun?.rolloverPending} onClick={archiveAndReset} className="bg-amber-700 text-white rounded-lg px-4 py-2 disabled:opacity-50">أرشفة الصفقات وتصفير حساب PAPER</button>
-                  <p className="text-xs text-slate-300">رأس المال الجديد = رأس المال الابتدائي؛ الأرباح والرسوم والعدادات منفصلة. لا يتم حذف الأرشيف.</p>
-                  {(archiveMessage||stats?.paperRun?.rolloverPending||stats?.paperRun?.error)&&<p className="text-sm text-amber-300">{stats?.paperRun?.error||archiveMessage||'أرشفة معلقة حتى إغلاق الصفقات'}</p>}
-                </div>
-                {configError && <p role="alert" className="text-sm text-rose-400">{configError}</p>}
-                <button onClick={saveConfig} disabled={isSavingConfig}
-                  className="bg-blue-600 hover:bg-blue-500 text-white px-6 py-2 rounded-lg font-bold flex items-center gap-2">
-                   {isSavingConfig ? <RefreshCw className="w-4 h-4 animate-spin"/> : <Save className="w-4 h-4"/>}
-                   حفظ الإعدادات
-                </button>
              </div>
           </div>
        )}
@@ -607,12 +704,6 @@ export const PredatorDashboard: React.FC = () => {
                 </div>
              </div>
 
-             <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-3">
-                <h2 className="text-white font-bold">أرشيف دورات PAPER السابقة</h2>
-                <button onClick={loadArchivedRuns} className="bg-slate-700 rounded px-3 py-2 text-white">عرض الدورات المؤرشفة</button>
-                {archivedRuns.map(run=><div key={run.id} className="flex flex-wrap gap-3 items-center text-sm text-slate-300 border-t border-slate-700 pt-2"><span>{new Date(run.archivedAt).toLocaleString()}</span><span dir="ltr">PnL ${Number(run.netPnl).toFixed(2)}</span><span>{run.retainedTrades} صفقة محفوظة في لقطة الحساب</span><a className="text-blue-400" href={'/api/paper/runs/'+encodeURIComponent(run.id)} target="_blank" rel="noreferrer">فتح السجل</a><a className="text-blue-400" href={'/api/paper/runs/'+encodeURIComponent(run.id)+'/trades'} target="_blank" rel="noreferrer">جميع الصفقات المسجلة (صفحات)</a></div>)}
-                <a className="block text-blue-400 text-sm" href="/api/research/archive?type=trading_decisions" target="_blank" rel="noreferrer">السجل التاريخي الكامل (صفحات)</a>
-             </div>
              {/* Closed Trades History */}
              <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 shadow-[0_0_15px_rgba(59,130,246,0.05)]">
                 <h2 className="text-lg text-white font-bold mb-4 flex gap-2 items-center"><FileText className="w-4 h-4 text-emerald-400"/> سجل الصفقات المغلقة</h2>
@@ -633,11 +724,11 @@ export const PredatorDashboard: React.FC = () => {
                          نظام التفوق الرياضي 3:1 نشط
                       </span>
                       <span className="text-xs bg-blue-500/20 text-blue-300 border border-blue-500/30 px-2 py-0.5 rounded font-mono">
-                         Adaptive • PAPER
+                         Win Target: 75%+
                       </span>
                    </div>
                    <p className="text-sm font-bold text-white">
-                      FLOW DIVERGENCE B — وقف ثابت وهدف ثابت وحماية رأس المال
+                      استراتيجية التناغم الثلاثي + درع الوقف الصفري لحماية رأس المال ($1,000)
                    </p>
                    <p className="text-xs text-slate-400">
                       يتم اقتناص الصفقات عند تلاقي سيولة الحيتان (CVD + OI) مع اتجاه البيتكوين، وتأمين الربح عند +0.70R بنقل الوقف لنقطة الدخول فوراً.
@@ -659,28 +750,11 @@ export const PredatorDashboard: React.FC = () => {
                       <span className="text-blue-400 font-bold text-base">
                          {stats?.today?.count > 0 
                             ? `${((stats.today.wins / stats.today.count) * 100).toFixed(0)}%` 
-                            : '0%'}
+                            : '100%'}
                       </span>
                    </div>
                 </div>
              </div>
-
-             {stats?.scanCoverage && (
-                <div className="bg-slate-900 border border-slate-700 rounded-xl p-4 text-sm text-slate-200">
-                   <h3 className="font-bold text-white mb-2">تغطية سوق Binance Futures — جميع العقود الدائمة USDT / USDC</h3>
-                   <div className="flex flex-wrap gap-x-5 gap-y-2">
-                      <span>العقود المؤهلة: <strong>{stats.scanCoverage.universeLastUpdatedAt ? stats.scanCoverage.eligibleSymbols : 'جارٍ تحميل القائمة'}</strong></span>
-                      <span>حجم الدفعة: <strong>{stats.scanCoverage.effectiveBatchSize}</strong></span>
-                      <span>مفحوصة في الجولة الحالية: <strong>{stats.scanCoverage.currentPassAttempted}</strong></span>
-                      <span>جولات مكتملة: <strong>{stats.scanCoverage.completedPasses}</strong></span>
-                   </div>
-                   {stats.scanCoverage.lastCompletedPass && <p className="mt-2 text-xs text-slate-400">
-                      آخر جولة: {stats.scanCoverage.lastCompletedPass.succeeded} عقد ببيانات شموع كافية من {stats.scanCoverage.lastCompletedPass.universeSize} عقد
-                      ، في {(stats.scanCoverage.lastCompletedPass.durationMs/1000).toFixed(0)} ثانية
-                   </p>}
-                   {stats.scanCoverage.rateLimitBackoffUntil && <p className="mt-2 text-xs text-amber-400">توقف مؤقت لحماية اتصال Binance من تجاوز حد الطلبات.</p>}
-                </div>
-             )}
 
              {/* Financial Summary */}
              <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
