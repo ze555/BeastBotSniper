@@ -48,10 +48,16 @@ export function mark(p,q){const px=(p.sign===1?q.bid:q.ask)*(1-p.sign*p.slip);re
 
 export function walletEquity(w){return w.balance+w.positions.reduce((n,p)=>n+Math.min(0,p.pnl||0),0);}
 
+export function invertSignal(s){
+ if(!s||!["LONG","SHORT"].includes(s.side)||s.sign!==(s.side==="LONG"?1:-1)||s.executionMode==="INVERTED")return null;
+ return {...s,originalSide:s.side,originalSign:s.sign,side:s.side==="LONG"?"SHORT":"LONG",sign:-s.sign,executionMode:"INVERTED"};
+}
+
 export function enter(w,s,symbol,q,now,evidence){
  const fee=.0004,slip=.0002;
  if(!s||s.kind!==w.id||!['LONG','SHORT'].includes(s.side)||s.sign!==(s.side==="LONG"?1:-1)||!quoteValid(q,now)||now-s.at>390000||s.at>=now||!Number.isFinite(s.atr)||s.atr<=0||w.positions.length>=w.maxTrades||w.positions.some(p=>p.symbol===symbol)||w.lastSignals[symbol]===s.at)return null;
- if(!evidence||!Number.isFinite(evidence.oiDelta)||!Number.isFinite(evidence.book)||!Number.isFinite(evidence.at)||now-evidence.at>30000||evidence.at>now+1000||s.sign*evidence.book<-.20)return null;
+ if(!evidence||!Number.isFinite(evidence.oiDelta)||!Number.isFinite(evidence.book)||!Number.isFinite(evidence.at)||now-evidence.at>30000||evidence.at>now+1000||(s.executionMode==="INVERTED"?s.originalSign:s.sign)*evidence.book<-.20)return null;
+ if(s.executionMode==="INVERTED"&&(s.originalSign!==-s.sign||s.originalSide!==(s.sign===1?"SHORT":"LONG")))return null;
  const eq=walletEquity(w),date=new Date(now).toISOString().slice(0,10);
  if(w.day!==date){w.day=date;w.dayStart=eq;}
  w.peak=Math.max(w.peak,eq);
