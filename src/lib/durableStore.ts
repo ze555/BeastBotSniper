@@ -76,7 +76,27 @@ export async function initializePersistence():Promise<boolean>{
 }
 export async function restoreSnapshot():Promise<any|null>{
   if(!database)return null;
-  const row=await sqlGet<{payload:string}>("SELECT payload FROM state WHERE key=?",[stateKey]);
+  let row=await sqlGet<{payload:string}>("SELECT payload FROM state WHERE key=?",[stateKey]);
+  // Rollback recovery only: the SAW cutover retired the previous active ledger.
+  // Preserve the archived original, restore its settings and balance exactly,
+  // and use a distinct run identifier so future rollover cannot collide.
+  if(!row){
+    await sqlRun("BEGIN IMMEDIATE");
+    try{
+      const marker=await sqlGet<{payload:string}>("SELECT payload FROM state WHERE key=?",["pre-saw-rollback-restored"]);
+      const archived=await sqlGet<{payload:string}>("SELECT payload FROM paper_runs WHERE id=?",["2bb91565-d45f-4546-9ad3-2c6dfeb860cd"]);
+      if(!marker&&archived){
+        const p=JSON.parse(archived.payload);
+        if(p.schemaVersion!==1||!Array.isArray(p.activeTrades)||p.activeTrades.length!==0||!Array.isArray(p.closedTrades)||!Number.isFinite(p.balance)||!Number.isFinite(p.virtualBalance)||p.balance<0||p.virtualBalance<0||!Number.isFinite(p.initialVirtualBalance)||p.initialVirtualBalance<=0)throw Error("Pre-SAW archive cannot be safely restored");
+        const restored={...p,runId:"rollback-pre-saw-20261207",runBuildId:process.env.RAILWAY_GIT_COMMIT_SHA||p.runRevision||p.revision,rolloverPending:false};
+        const payload=JSON.stringify(restored),at=new Date().toISOString();
+        await sqlRun("INSERT INTO state(key,payload,updated_at) VALUES(?,?,?)",[stateKey,payload,at]);
+        await sqlRun("INSERT INTO state(key,payload,updated_at) VALUES(?,?,?)",["pre-saw-rollback-restored",JSON.stringify({source:"2bb91565-d45f-4546-9ad3-2c6dfeb860cd",at}),at]);
+        row={payload};console.log("[PERSISTENCE] Restored pre-SAW archived PAPER ledger; balance $"+p.virtualBalance.toFixed(2));
+      }
+      await sqlRun("COMMIT");
+    }catch(e){await sqlRun("ROLLBACK").catch(()=>{});throw e;}
+  }
   if(!row)return null;
   const v=JSON.parse(row.payload);
   if(v?.schemaVersion!==1 || !Array.isArray(v.closedTrades)||!Array.isArray(v.activeTrades)||
@@ -269,6 +289,3 @@ export async function replayRecordedTradeExits(afterId=0,limit=5){
   }
   return {rows,nextCursor:closed.nextCursor,hasMore:closed.hasMore};
 }
-
-/** Retire the inactive legacy account only after its full state is safely archived. Existing archive rows are untouched. */
-export async function retireLegacyState(){if(!database)throw Error("Legacy archive not available");await writeQueue;await sqlRun("BEGIN IMMEDIATE");try{const row=await sqlGet<{payload:string}>("SELECT payload FROM state WHERE key=?",[stateKey]);if(row){const s=JSON.parse(row.payload);if(!Array.isArray(s.activeTrades)||s.activeTrades.length)throw Error("Legacy open positions require reconciliation");const id="retired-"+String(s.runId||"legacy-before-paper-runs");const existing=await sqlGet<{payload:string}>("SELECT payload FROM paper_runs WHERE id=?",[id]);if(existing&&existing.payload!==row.payload)throw Error("Archive ID collision");if(!existing)await sqlRun("INSERT INTO paper_runs(id,archived_at,payload) VALUES(?,?,?)",[id,new Date().toISOString(),row.payload]);await sqlRun("DELETE FROM state WHERE key=?",[stateKey]);console.log("[ARCHIVE] Legacy active state retired; archive retained");}await sqlRun("COMMIT");}catch(e){await sqlRun("ROLLBACK").catch(()=>{});throw e;}}
