@@ -19,3 +19,21 @@ export function saveSawStore(s){const snapshot=structuredClone(validate(s));cons
  queue=work.catch(e=>{storage.lastError=String(e?.message||e);});return work;}
 export async function flushSawStore(){await queue;if(storage.lastError)throw Error(storage.lastError);}
 export async function closeSawStore(){await flushSawStore();await new Promise((ok,no)=>db.close(e=>e?no(e):ok()));db=null;fingerprints=new Map();storage.ready=false;}
+
+/** One-time atomic PAPER reset. The previous run includes open positions as
+ * unfinished snapshots, not invented closing fills. The archive key prevents
+ * repeated resets on later restarts. Must run before scanner startup. */
+export async function resetSawOnce(id,old,fresh){
+ await flushSawStore();
+ await exec("CREATE TABLE IF NOT EXISTS saw_run_archive(id TEXT PRIMARY KEY,archived_at INTEGER NOT NULL,payload TEXT NOT NULL)");
+ const existing=await all("SELECT id FROM saw_run_archive WHERE id=?",[id]);if(existing.length)return old;
+ const previous=structuredClone(validate(old)),next=structuredClone(validate(fresh));
+ for(const w of next.wallets){const p=previous.wallets.find(x=>x.id===w.id);for(const k of ["maxTrades","risk","leverage","target","hold","dailyLimit","maxDrawdown","maxRisk"])w[k]=p[k];}
+ const now=Date.now();next.runId=id;next.runStartedAt=now;
+ const header={...next,wallets:next.wallets.map(({positions,closed,...w})=>w)};
+ await exec("BEGIN IMMEDIATE");
+ try{await run("INSERT INTO saw_run_archive(id,archived_at,payload) VALUES(?,?,?)",[id,now,JSON.stringify(previous)]);await run("DELETE FROM saw_trades");await run("UPDATE saw_state SET payload=?,updated_at=? WHERE id=1",[JSON.stringify(header),now]);await exec("COMMIT");}catch(e){await exec("ROLLBACK").catch(()=>{});throw e;}
+ fingerprints.clear();storage.open=0;storage.closed=0;storage.lastSavedAt=now;storage.source="ARCHIVED_RESET";storage.lastError=null;console.log("[SAW] Archived previous PAPER run; reset four wallets to $1000, run="+id);return next;
+}
+export async function sawRunArchives(){await flushSawStore();await exec("CREATE TABLE IF NOT EXISTS saw_run_archive(id TEXT PRIMARY KEY,archived_at INTEGER NOT NULL,payload TEXT NOT NULL)");return (await all("SELECT id,archived_at,payload FROM saw_run_archive ORDER BY archived_at DESC")).map(r=>{const s=JSON.parse(r.payload);return {id:r.id,archivedAt:r.archived_at,runId:s.runId||null,wallets:s.wallets.map(w=>({id:w.id,balance:w.balance,open:w.positions.length,closed:w.closed.length}))};});}
+export async function sawRunArchive(id){await flushSawStore();const rows=await all("SELECT archived_at,payload FROM saw_run_archive WHERE id=?",[id]);return rows.length?{archivedAt:rows[0].archived_at,...JSON.parse(rows[0].payload)}:null;}
