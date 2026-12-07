@@ -19,6 +19,7 @@ import { evaluateEntryQuality } from "./entryQualityEngine.js";
 import { startFuturesWaveFeed, stopFuturesWaveFeed, getFuturesTapeFlow, getFuturesWaveCandidates, getFuturesLiquidationFlow, getFuturesWaveFeedStatus } from "./futuresWaveFeed.js";
 import { evaluateTriRegimeExecution, detectMacroRegime, TriRegimeEvaluationResult } from "./triRegimeEngine.js";
 import { evaluateHitAndRunPolicy } from "./hitAndRunPolicy.js";
+import { binanceRateLimiter } from "./binanceRateLimiter.js";
 export { evaluateExecutionFilter, evaluateTriRegimeExecution, detectMacroRegime };
 
 const BINANCE_FAPI = "https://fapi.binance.com";
@@ -333,28 +334,85 @@ export function setActive(val: boolean) { botActive = val; if (!val) stopFutures
 export function isActive() { return botActive; }
 
 // --- DATA FETCHING ---
+let cachedActiveUsdtPerpetuals = new Set<string>();
+let lastRateLimitLogAt = 0;
+
+function logRateLimitOnce(msg: string, type: 'warn'|'error'|'info' = 'warn') {
+   const now = Date.now();
+   if (now - lastRateLimitLogAt >= 15_000) {
+      lastRateLimitLogAt = now;
+      addLog(msg, type);
+   }
+}
+
+const inFlightGetRequests = new Map<string, Promise<any>>();
+
+async function binanceGet(url: string, config: any = {}, opts: { bypassRateLimitPause?: boolean } = {}) {
+   if (!opts.bypassRateLimitPause && binanceRateLimiter.isRateLimitPaused()) {
+      const status = binanceRateLimiter.getStatus();
+      logRateLimitOnce(`⏳ [حماية API 429] تم إيقاف طلبات المسح مؤقتاً لمدة ${Math.ceil(status.remainingPauseMs / 1000)} ثانية لتجنب الحظر.`, "warn");
+      throw new Error("BINANCE_RATE_LIMIT_PAUSED");
+   }
+
+   const dedupKey = `${url}::${JSON.stringify(config?.params || {})}`;
+   const existing = inFlightGetRequests.get(dedupKey);
+   if (existing) return existing;
+
+   const promise = (async () => {
+      try {
+         const res = await axios.get(url, config);
+         binanceRateLimiter.recordResponseHeaders(res.headers);
+         return res;
+      } catch (err: any) {
+         const status = err?.response?.status;
+         if (status === 429 || status === 418) {
+            const retryAfter = err?.response?.headers?.["retry-after"] ?? err?.response?.headers?.["Retry-After"];
+            const pauseMs = binanceRateLimiter.recordRateLimitError(status, retryAfter);
+            logRateLimitOnce(`🛑 [تنبيه باينانس ${status}] تم تفعيل تهدئة إجبارية لمدة ${(pauseMs / 1000).toFixed(0)}ث للحفاظ على أمان الحساب ومنع حظر IP.`, "error");
+         } else if (err?.response?.headers) {
+            binanceRateLimiter.recordResponseHeaders(err.response.headers);
+         }
+         throw err;
+      } finally {
+         inFlightGetRequests.delete(dedupKey);
+      }
+   })();
+
+   inFlightGetRequests.set(dedupKey, promise);
+   return promise;
+}
+
 async function updateDynamicWatchlist() {
    try {
       const now = Date.now();
-      const needsFullUpdate = now - lastWatchlistUpdate >= 2 * 60 * 60 * 1000 || WATCHLIST.length < 20;
+      const needsFullUpdate = now - lastWatchlistUpdate >= 2 * 60 * 60 * 1000 || WATCHLIST.length < 20 || cachedActiveUsdtPerpetuals.size === 0;
       const needsHotUpdate = now - lastHotWatchlistUpdate >= 60 * 1000 || HOT_WATCHLIST.length < 5;
 
       if (!needsFullUpdate && !needsHotUpdate) {
          return;
       }
+      if (binanceRateLimiter.isRateLimitPaused()) {
+         return;
+      }
 
-      const [res, exchangeInfo] = await Promise.all([
-         axios.get(`${BINANCE_FAPI}/fapi/v1/ticker/24hr`, { timeout: 8000 }),
-         axios.get(`${BINANCE_FAPI}/fapi/v1/exchangeInfo`, { timeout: 8000 })
-      ]);
-      if (!Array.isArray(res.data) || res.data.length === 0 || !Array.isArray(exchangeInfo.data?.symbols)) return;
-      const activeUsdtPerpetuals = new Set(
-         exchangeInfo.data.symbols
-            .filter((item: any) => item.contractType === "PERPETUAL" && item.quoteAsset === "USDT" && item.status === "TRADING")
-            .map((item: any) => item.symbol)
-      );
-      // Continuous aggTrade streams watch the entire active USDT-M perpetual universe between REST scan cycles.
-      startFuturesWaveFeed(Array.from(activeUsdtPerpetuals));
+      const tickerPromise = binanceGet(`${BINANCE_FAPI}/fapi/v1/ticker/24hr`, { timeout: 8000 });
+      const exchangeInfoPromise = needsFullUpdate
+         ? binanceGet(`${BINANCE_FAPI}/fapi/v1/exchangeInfo`, { timeout: 8000 })
+         : Promise.resolve(null);
+
+      const [res, exchangeInfo] = await Promise.all([tickerPromise, exchangeInfoPromise]);
+      if (!Array.isArray(res.data) || res.data.length === 0) return;
+
+      if (exchangeInfo && Array.isArray(exchangeInfo.data?.symbols)) {
+         cachedActiveUsdtPerpetuals = new Set(
+            exchangeInfo.data.symbols
+               .filter((item: any) => item.contractType === "PERPETUAL" && item.quoteAsset === "USDT" && item.status === "TRADING")
+               .map((item: any) => item.symbol)
+         );
+         // Continuous aggTrade streams watch the entire active USDT-M perpetual universe between REST scan cycles.
+         startFuturesWaveFeed(Array.from(cachedActiveUsdtPerpetuals));
+      }
+      const activeUsdtPerpetuals = cachedActiveUsdtPerpetuals;
       
       const excludedBases = [
          'USDC', 'BUSD', 'TUSD', 'FDUSD', 'USDD', 'PYUSD', 'DAI', 'USDP', 'TRUE', 'EUR', 'GBP', 'AEUR', 'PAXG', 'XAUT',
@@ -363,7 +421,8 @@ async function updateDynamicWatchlist() {
       ];
       
       const validTickers = res.data.filter((s: any) => {
-         if (!s.symbol || !activeUsdtPerpetuals.has(s.symbol)) return false;
+         if (!s.symbol) return false;
+         if (activeUsdtPerpetuals.size > 0 && !activeUsdtPerpetuals.has(s.symbol)) return false;
          const base = s.symbol.replace('USDT', '');
          if (excludedBases.includes(base)) return false;
          const quoteVol = parseFloat(s.quoteVolume) || 0;
@@ -406,7 +465,9 @@ async function updateDynamicWatchlist() {
          }
       }
    } catch (e: any) {
-      console.warn(`Watchlist update notice: ${e.message}`);
+      if (e?.message !== "BINANCE_RATE_LIMIT_PAUSED") {
+         console.warn(`Watchlist update notice: ${e.message}`);
+      }
    }
 }
 
@@ -443,21 +504,24 @@ function setCached(cache: Map<string, CacheEntry>, key: string, data: any, ttlMs
    cache.set(key, { data, expiresAt: Date.now() + ttlMs });
 }
 
-async function fetchKl(symbol: string, interval: string, limit: number) {
+let lastBulkFundingFetchAt = 0;
+
+async function fetchKl(symbol: string, interval: string, limit: number, opts: { bypassRateLimitPause?: boolean } = {}) {
    const cacheKey = `${symbol}:${interval}:${limit}`;
    const cached = getCached<any[]>(klineCache, cacheKey);
    if (cached) return cached;
 
-   // TTL based on timeframe: 4h cached for 60s, 15m for 20s, 5m for 10s
-   let ttl = 10000;
-   if (interval === "4h") ttl = 60000;
-   else if (interval === "15m") ttl = 20000;
-   else if (interval === "5m") ttl = 10000;
+   // TTL aligned with 15s scan cadence to avoid redundant fetches mid-cycle:
+   // 4h cached 90s, 15m for 25s, 5m for 15s, 1m for 8s
+   let ttl = 8000;
+   if (interval === "4h") ttl = 90000;
+   else if (interval === "15m") ttl = 25000;
+   else if (interval === "5m") ttl = 15000;
 
-   const res = await axios.get(`${BINANCE_FAPI}/fapi/v1/klines`, {
+   const res = await binanceGet(`${BINANCE_FAPI}/fapi/v1/klines`, {
       params: { symbol, interval, limit },
       timeout: 5000
-   });
+   }, opts);
    const parsed = res.data.map((k: any) => ({
       openTime: k[0],
       open: parseFloat(k[1]),
@@ -475,42 +539,69 @@ async function fetchKl(symbol: string, interval: string, limit: number) {
    return parsed;
 }
 
-async function fetchFunding(symbol: string) {
+async function fetchFunding(symbol: string, opts: { bypassRateLimitPause?: boolean } = {}) {
    const cached = getCached<number>(fundingCache, symbol);
    if (cached !== null) return cached;
 
-   const res = await axios.get(`${BINANCE_FAPI}/fapi/v1/premiumIndex`, { params: { symbol }, timeout: 5000 });
+   const now = Date.now();
+   // Bulk-fetch all symbols' funding rates in 1 request every 60s instead of 40+ per-symbol requests
+   if (now - lastBulkFundingFetchAt >= 60_000) {
+      try {
+         const bulkRes = await binanceGet(`${BINANCE_FAPI}/fapi/v1/premiumIndex`, { timeout: 6000 }, opts);
+         if (Array.isArray(bulkRes.data)) {
+            lastBulkFundingFetchAt = now;
+            for (const item of bulkRes.data) {
+               if (item?.symbol && item?.lastFundingRate !== undefined) {
+                  const r = parseFloat(item.lastFundingRate);
+                  if (Number.isFinite(r)) setCached(fundingCache, item.symbol, r, 60000);
+               }
+            }
+            const populated = getCached<number>(fundingCache, symbol);
+            if (populated !== null) return populated;
+         }
+      } catch {
+         // Fall back to single-symbol query if bulk fails (unless paused)
+      }
+   }
+
+   const res = await binanceGet(`${BINANCE_FAPI}/fapi/v1/premiumIndex`, { params: { symbol }, timeout: 5000 }, opts);
    const rate = parseFloat(res.data.lastFundingRate);
-   // Funding rates update every 8 hours, caching for 60 seconds is extremely safe
    setCached(fundingCache, symbol, rate, 60000);
    return rate;
 }
 
-async function fetchOI(symbol: string, period: string, limit: number = 5) {
+async function fetchOI(symbol: string, period: string, limit: number = 5, opts: { bypassRateLimitPause?: boolean } = {}) {
    const cacheKey = `${symbol}:${period}:${limit}`;
    const cached = getCached<any[]>(oiCache, cacheKey);
    if (cached) return cached;
 
    try {
-       const res = await axios.get(`${BINANCE_FAPI}/futures/data/openInterestHist`, {
+       const res = await binanceGet(`${BINANCE_FAPI}/futures/data/openInterestHist`, {
          params: { symbol, period, limit }, timeout: 5000
-       });
-       // Open interest data updates periodically; caching for 30s significantly reduces load
-       setCached(oiCache, cacheKey, res.data, 30000);
+       }, opts);
+       // Open interest data updates periodically; caching for 60s cuts /futures/data weight in half
+       setCached(oiCache, cacheKey, res.data, 60000);
        return res.data;
    } catch { return []; }
 }
 
-async function fetchFuturesAggressorFlow(symbol: string) {
+async function fetchFuturesAggressorFlow(symbol: string, opts: { skipRestIfWsConnected?: boolean; bypassRateLimitPause?: boolean } = {}) {
    const liveFlow = getFuturesTapeFlow(symbol);
-   // Prefer the in-memory tape only after it has a meaningful 5m history; otherwise REST backfills recent prints.
+   // Prefer the in-memory WebSocket tape (0 REST weight) when connected with recent 5m activity
    if (liveFlow && liveFlow.trades5m >= 10) return liveFlow;
+
+   // On broad background scans, if live WebSockets are already connected across the universe and
+   // the symbol doesn't even have minimal WS prints, skip the expensive 20-weight REST aggTrades fallback.
+   if (opts.skipRestIfWsConnected && getFuturesWaveFeedStatus().connections > 0) {
+      return liveFlow;
+   }
+
    const key = `futures:${symbol}`;
    const cached = getCached<any>(aggTradeCache, key);
    if (cached) return cached;
-   const res = await axios.get(`${BINANCE_FAPI}/fapi/v1/aggTrades`, {
+   const res = await binanceGet(`${BINANCE_FAPI}/fapi/v1/aggTrades`, {
       params: { symbol, limit: 1000 }, timeout: 5000
-   });
+   }, opts);
    if (!Array.isArray(res.data) || res.data.length === 0) throw new Error("No Futures aggregate trades");
    const now = Date.now();
    const parsed = res.data.map((trade: any) => ({
@@ -539,14 +630,14 @@ async function fetchFuturesAggressorFlow(symbol: string) {
       priceChange30sPct: w30.priceChangePct, priceChange1mPct: w1m.priceChangePct, priceChange5mPct: w5m.priceChangePct,
       source: "BINANCE_AGG_TRADES" as const
    };
-   setCached(aggTradeCache, key, flow, 2_000);
+   setCached(aggTradeCache, key, flow, 8_000);
    return flow;
 }
 
-async function fetchOrderBookEvidence(symbol: string) {
+async function fetchOrderBookEvidence(symbol: string, opts: { bypassRateLimitPause?: boolean } = {}) {
    const cached = getCached<any>(depthCache, symbol);
    if (cached) return cached;
-   const res = await axios.get(`${BINANCE_FAPI}/fapi/v1/depth`, { params: { symbol, limit: 20 }, timeout: 5000 });
+   const res = await binanceGet(`${BINANCE_FAPI}/fapi/v1/depth`, { params: { symbol, limit: 20 }, timeout: 5000 }, opts);
    const bids = Array.isArray(res.data?.bids) ? res.data.bids : [];
    const asks = Array.isArray(res.data?.asks) ? res.data.asks : [];
    if (!bids.length || !asks.length) throw new Error("Order book unavailable");
@@ -570,7 +661,7 @@ async function fetchOrderBookEvidence(symbol: string) {
       observedAt,
       source: "BINANCE_DEPTH" as const
    };
-   setCached(depthCache, symbol, book, 2000);
+   setCached(depthCache, symbol, book, 5000);
    return book;
 }
 
@@ -668,10 +759,17 @@ async function getContext() {
 }
 
 // --- SEC 2: WHALE READER ---
-async function readWhale(symbol: string, btc_chg: number) {
-   const c15 = await fetchKl(symbol, "15m", 210);
-   const c5 = await fetchKl(symbol, "5m", 30);
-   const c4h = await fetchKl(symbol, "4h", 20);
+async function readWhale(
+   symbol: string,
+   btc_chg: number,
+   opts: { skipOrderBook?: boolean; skipRestAggTradesIfWsConnected?: boolean; bypassRateLimitPause?: boolean } = {}
+) {
+   const reqOpts = { bypassRateLimitPause: opts.bypassRateLimitPause };
+   const [c15, c5, c4h] = await Promise.all([
+      fetchKl(symbol, "15m", 210, reqOpts),
+      fetchKl(symbol, "5m", 30, reqOpts),
+      fetchKl(symbol, "4h", 20, reqOpts)
+   ]);
 
    if (c15.length < 20 || c5.length < 15 || c4h.length < 10) {
       throw new Error("Insufficient klines for whale reader");
@@ -702,7 +800,7 @@ async function readWhale(symbol: string, btc_chg: number) {
    // Mixed ONLY when 15m and 5m directly oppose each other without clear directional pressure:
    const cvd_mixed = !directional_bull && !directional_bear;
 
-   const oiData = await fetchOI(symbol, "15m", 4);
+   const oiData = await fetchOI(symbol, "15m", 4, reqOpts);
    let oi_chg = 0;
    if (oiData && oiData.length >= 4) {
       const oi0 = parseFloat(oiData[oiData.length-1].sumOpenInterest);
@@ -722,7 +820,7 @@ async function readWhale(symbol: string, btc_chg: number) {
    else if (p_chg > 0 && oi_chg > 0 && slope15 < 0) scenario = "BULL_TRAP";
    else if (p_chg < 0 && oi_chg > 0 && slope15 > 0) scenario = "BEAR_TRAP";
 
-   const fund = await fetchFunding(symbol);
+   const fund = await fetchFunding(symbol, reqOpts);
    const oiLatest = oiData?.[oiData.length - 1];
    const oiTimestamp = Number(oiLatest?.timestamp);
    const oi_available = Boolean(oiData && oiData.length >= 4 &&
@@ -730,8 +828,11 @@ async function readWhale(symbol: string, btc_chg: number) {
       (Number.isFinite(oiTimestamp) && Date.now() - oiTimestamp >= 0 && Date.now() - oiTimestamp <= 20 * 60 * 1000));
    // Futures-only evidence collection. Spot is intentionally not queried.
    const [futuresFlowResult, orderBookResult] = await Promise.allSettled([
-      fetchFuturesAggressorFlow(symbol),
-      fetchOrderBookEvidence(symbol)
+      fetchFuturesAggressorFlow(symbol, {
+         skipRestIfWsConnected: opts.skipRestAggTradesIfWsConnected,
+         bypassRateLimitPause: opts.bypassRateLimitPause
+      }),
+      opts.skipOrderBook ? Promise.resolve(null) : fetchOrderBookEvidence(symbol, reqOpts)
    ]);
    const futuresFlow = futuresFlowResult.status === "fulfilled" ? futuresFlowResult.value : null;
    const orderBook = orderBookResult.status === "fulfilled" ? orderBookResult.value : null;
@@ -865,12 +966,16 @@ async function readPrice(symbol: string, kl: any[], kl5: any[] = []) {
 }
 
 // --- SEC 4: INSTITUTIONAL EVIDENCE ENTRY ENGINE (NO SCORE) ---
-async function evaluateInstitutionalEntry(symbol: string, ctx: any) {
+async function evaluateInstitutionalEntry(symbol: string, ctx: any, opts: { isBackgroundScan?: boolean } = {}) {
    apexPredatorStats.totalEvaluations++;
    // BTC is context only: a market-wide BTC whipsaw must not suppress an independently violent altcoin Futures wave.
    if (!isLibyaTradingAllowed()) return { signal: "WAIT", reason: "OUTSIDE_LIBYA_HOURS" };
 
-   const w = await readWhale(symbol, ctx.btc_chg);
+   // Lazy OrderBook fetching: skip 5-weight depth call until live flow proves viable activity (>= $1,500)
+   const w = await readWhale(symbol, ctx.btc_chg, {
+      skipOrderBook: true,
+      skipRestAggTradesIfWsConnected: opts.isBackgroundScan
+   });
    const p: any = await readPrice(symbol, w.c15, w.c5);
    // readPrice uses 15m context; ignition detection requires a separate live 1m Futures feed.
    const waveCandles = await fetchKl(symbol, "1m", 30);
@@ -882,12 +987,16 @@ async function evaluateInstitutionalEntry(symbol: string, ctx: any) {
    // Include the still-forming 1m Futures candle to avoid waiting for candle close.
    const closedCandles = waveCandles.slice(-30);
    const previousInstitutionalState = institutionalStateBySymbol.get(symbol);
-   // Re-fetch a missing/stale depth snapshot before allowing an executable entry.
+   // Only fetch OrderBook depth (weight 5) when futuresFlow clears minimum activity threshold,
+   // eliminating ~80% of wasted depth calls on dead symbols with zero effect on valid entries.
+   const flowNotional30s = (w.futuresFlow?.buyQuote30s ?? w.futuresFlow?.buyQuote ?? 0) + (w.futuresFlow?.sellQuote30s ?? w.futuresFlow?.sellQuote ?? 0);
    let executionOrderBook = w.orderBook;
-   if (!executionOrderBook || !Number.isFinite(executionOrderBook.observedAt) ||
-       Date.now() - executionOrderBook.observedAt > 8_000) {
-      try { executionOrderBook = await fetchOrderBookEvidence(symbol); }
-      catch { executionOrderBook = null; }
+   if (w.futuresFlow && flowNotional30s >= 1500) {
+      if (!executionOrderBook || !Number.isFinite(executionOrderBook.observedAt) ||
+          Date.now() - executionOrderBook.observedAt > 8_000) {
+         try { executionOrderBook = await fetchOrderBookEvidence(symbol); }
+         catch { executionOrderBook = null; }
+      }
    }
    w.orderBook = executionOrderBook;
    const liquidationFlowAtEntry = getFuturesLiquidationFlow(symbol);
@@ -1290,7 +1399,8 @@ function executeTrade(symbol: string, decision: any) {
 // --- SEC 6: EXIT BRAIN ---
 async function exitBrain(trade: any, ctx: any) {
    const t = trade;
-   const w = await readWhale(t.symbol, 0); // Fast check
+   // Active trade exit monitoring bypasses soft scan pause and skips unused orderBook depth fetch
+   const w = await readWhale(t.symbol, 0, { skipOrderBook: true, bypassRateLimitPause: true });
    const p = await readPrice(t.symbol, w.c15);
    
    const price = p.price;
@@ -1610,16 +1720,21 @@ export async function runApexLoop() {
 
       // ═══ STAGE 1: PRIORITY HOT MOMENTUM QUEUE (Checked Every 15 Seconds) ═══
       // Examines top active movers & crypto majors instantly to catch breakout candle inception
+      if (binanceRateLimiter.isRateLimitPaused()) {
+         isLoopRunning = false;
+         return;
+      }
+
       const hotCandidates = Array.from(new Set([...getFuturesWaveCandidates(Date.now()), ...HOT_WATCHLIST]))
          .filter(sym => !activeTrades.some(t => t.symbol === sym) && !isSymbolInCooldown(sym));
-      const hotChunkSize = 5;
+      const hotChunkSize = 4;
       for (let i = 0; i < hotCandidates.length; i += hotChunkSize) {
-         if (!canOpenMore()) break;
+         if (!canOpenMore() || binanceRateLimiter.isRateLimitPaused()) break;
          const chunk = hotCandidates.slice(i, i + hotChunkSize);
          const promises = chunk.map(async (sym: string) => {
             if (activeTrades.some(t => t.symbol === sym)) return null;
             try {
-               const dec = await evaluateInstitutionalEntry(sym, ctx);
+               const dec = await evaluateInstitutionalEntry(sym, ctx, { isBackgroundScan: false });
                return { sym, dec };
             } catch {
                return null;
@@ -1637,6 +1752,9 @@ export async function runApexLoop() {
                }
             }
          }
+         if (i + hotChunkSize < hotCandidates.length) {
+            await new Promise(r => setTimeout(r, 80));
+         }
       }
 
       // If available capacity was filled by hot momentum mover, end cycle
@@ -1646,6 +1764,17 @@ export async function runApexLoop() {
       }
 
       // ═══ STAGE 2: BROADER UNIVERSE ROTATION (Round-Robin Batch) ═══
+      // Gracefully pause background universe scan if Binance 1m weight approaches limit (>= 1800/2400)
+      if (binanceRateLimiter.shouldThrottleBackgroundScan()) {
+         const rl = binanceRateLimiter.getStatus();
+         logRateLimitOnce(
+            `⚖️ [حماية API باينانس] تم تأجيل المسح الموسع لهذه الدورة (الوزن المستخدم: ${rl.usedWeight1m}/2400) للحفاظ على استمرارية الصفقات المفتوحة والقائمة الساخنة بدون 429.`,
+            "info"
+         );
+         isLoopRunning = false;
+         return;
+      }
+
       if (currentBatchIndex >= WATCHLIST.length) {
          currentBatchIndex = 0;
       }
@@ -1661,15 +1790,15 @@ export async function runApexLoop() {
          currentBatchIndex = 0; // Reset
       }
 
-      // Process batch symbols in fast concurrent chunks of 5
-      const chunkSize = 5;
+      // Process batch symbols in paced chunks of 3 with 120ms anti-burst spacing
+      const chunkSize = 3;
       for (let i = 0; i < batchSymbols.length; i += chunkSize) {
-         if (!canOpenMore()) break;
+         if (!canOpenMore() || binanceRateLimiter.shouldThrottleBackgroundScan()) break;
          const chunk = batchSymbols.slice(i, i + chunkSize);
          const promises = chunk.map(async (sym: string) => {
             if (activeTrades.some(t => t.symbol === sym)) return null;
             try {
-               const dec = await evaluateInstitutionalEntry(sym, ctx);
+               const dec = await evaluateInstitutionalEntry(sym, ctx, { isBackgroundScan: true });
                return { sym, dec };
             } catch {
                return null;
@@ -1687,9 +1816,14 @@ export async function runApexLoop() {
                }
             }
          }
+         if (i + chunkSize < batchSymbols.length) {
+            await new Promise(r => setTimeout(r, 120));
+         }
       }
    } catch (e: any) {
-      addLog(`Loop Error: ${e.message}`, "error");
+      if (e?.message !== "BINANCE_RATE_LIMIT_PAUSED") {
+         addLog(`Loop Error: ${e.message}`, "error");
+      }
    } finally {
       isLoopRunning = false;
    }
