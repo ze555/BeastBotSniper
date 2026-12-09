@@ -16,6 +16,7 @@ import {
 import { evaluateExecutionFilter } from "./executionFilter.js";
 import { evaluateInstitutionalMarket, evaluateInstitutionalExit } from "./institutionalMarketEngine.js";
 import { evaluateEntryQuality } from "./entryQualityEngine.js";
+import { adaptiveDecision } from "./adaptiveDecision.js";
 import { startFuturesWaveFeed, stopFuturesWaveFeed, getFuturesTapeFlow, getFuturesWaveCandidates, getFuturesLiquidationFlow, getFuturesWaveFeedStatus } from "./futuresWaveFeed.js";
 import { evaluateTriRegimeExecution, detectMacroRegime, TriRegimeEvaluationResult } from "./triRegimeEngine.js";
 import { evaluateHitAndRunPolicy } from "./hitAndRunPolicy.js";
@@ -592,8 +593,8 @@ async function fetchFuturesAggressorFlow(symbol: string, opts: { skipRestIfWsCon
 
    // On broad background scans, if live WebSockets are already connected across the universe and
    // the symbol doesn't even have minimal WS prints, skip the expensive 20-weight REST aggTrades fallback.
-   if (opts.skipRestIfWsConnected && getFuturesWaveFeedStatus().connections > 0) {
-      return liveFlow;
+   if (opts.skipRestIfWsConnected && liveFlow && liveFlow.trades5m < 10) {
+      return null;
    }
 
    const key = `futures:${symbol}`;
@@ -1018,177 +1019,38 @@ async function evaluateInstitutionalEntry(symbol: string, ctx: any, opts: { isBa
       btcChange: Number.isFinite(ctx.btc_chg) ? ctx.btc_chg : null
    });
 
-   if (institutional.state !== "DATA_INSUFFICIENT") {
-      institutionalStateBySymbol.set(symbol, { state: institutional.state, direction: institutional.direction });
+   // BAIE v1 research branch: select strategy from symbol-local structure, executed flow and costs.
+   const adaptive = adaptiveDecision({timestamp: Date.now(), price: wavePrice,
+      candles: waveCandles, futuresFlow: w.futuresFlow, orderBook: executionOrderBook,
+      btcChange: ctx.btc_chg});
+   if (adaptive.side === "WAIT") {
+      addLog(`[BAIE WAIT] ${symbol}: ${adaptive.reason}`, "info");
+      return {signal:"WAIT", reason:adaptive.reason, p,w,ctx,institutional,adaptive};
    }
+   const direction = adaptive.side as "LONG" | "SHORT";
+   const pingPongCheck = isDirectionInAntiPingPong(symbol, direction);
+   if (pingPongCheck.blocked) return {signal:"WAIT",reason:pingPongCheck.reason,p,w,ctx,institutional};
+   const invalidation = direction === "LONG" ? wavePrice - adaptive.stopDistance : wavePrice + adaptive.stopDistance;
+   if (!Number.isFinite(invalidation) || invalidation <= 0) return {signal:"WAIT",reason:"INVALID_ADAPTIVE_STOP",p,w,ctx};
    p.institutionalEvidence = institutional;
    p.institutionalEntryCandles = waveCandles;
-   p.institutionalInvalidation = institutional.metrics.invalidationLevel;
-   if (institutional.state === "DATA_INSUFFICIENT") {
-      addLog(`⛔ ${symbol}: Institutional entry blocked — ${institutional.reason} Missing: ${institutional.missingEvidence.join(", ")}`, "warn");
-      return { signal: "WAIT", reason: institutional.reason, p, w, ctx, institutional };
-   }
-   if (!institutional.canEnter || institutional.direction === "NONE") {
-      if (institutional.state !== "DORMANT") {
-         addLog(`🔎 ${symbol}: ${institutional.state} — ${institutional.reason}`, "info");
-      }
-      return { signal: "WAIT", reason: institutional.reason, p, w, ctx, institutional };
-   }
-
-   const direction = institutional.direction;
-   const waveAtr = calcATR(waveCandles.map((c: any) => c.high), waveCandles.map((c: any) => c.low), waveCandles.map((c: any) => c.close), 14).pop() || p.atr14;
-   const entryQuality = evaluateEntryQuality({
-      side: direction,
-      price: wavePrice,
-      atr: waveAtr,
-      now: Date.now(),
-      candles: waveCandles.slice(-3),
-      flow: w.futuresFlow,
-      oiChange: w.oi_available ? w.oi_chg : null,
-      oiPriceChange: Number.isFinite(w.p_chg) ? w.p_chg : null,
-      cvd5mSlope: Number.isFinite(w.slope5) ? w.slope5 : null,
-      cvd15mSlope: Number.isFinite(w.slope15) ? w.slope15 : null,
-      cvd4hSlope: Number.isFinite(w.slope4h) ? w.slope4h : null
-   });
-   if (!entryQuality.allowed) {
-      addLog(`⛔ ${symbol}: Entry quality gate — ${entryQuality.quality}: ${entryQuality.reasons.join(" | ")}`, "warn");
-      return { signal: "WAIT", reason: entryQuality.reasons.join(" | "), p, w, ctx, institutional, entryQuality };
-   }
-
-   // ─── STRICT INSTITUTIONAL PRE-ENTRY GATES ───
-   // 1. CVD Multi-timeframe Confluence (Hard Veto if whales are positioning against the move)
-   if (entryQuality.cvdState === "OPPOSING") {
-      addLog(`⛔ ${symbol}: [CVD VETO] Higher timeframe CVD (5m/15m) opposes ${direction}. Whales are positioning against this move.`, "warn");
-      return { signal: "WAIT", reason: "INSTITUTIONAL_CVD_OPPOSING", p, w, ctx, institutional, entryQuality };
-   }
-
-   // 2. Anti-Overextension Guard (Avoid entering after move has already exhausted its initial surge)
-   const directionalMoveAtr = entryQuality.timingGate.directionalMoveAtr;
-   if (directionalMoveAtr !== null && directionalMoveAtr > 1.20) {
-      addLog(`⛔ ${symbol}: [OVEREXTENSION VETO] Move already extended ${directionalMoveAtr.toFixed(2)} ATR > 1.20 ATR in ${direction}. Avoid chasing top/bottom.`, "warn");
-      return { signal: "WAIT", reason: "LATE_EXPANSION_OVEREXTENDED", p, w, ctx, institutional, entryQuality };
-   }
-
-   // 3. Anti-Counter-Trend Candle Guard (Do not catch falling knives or fight active expansion)
-   if (directionalMoveAtr !== null && directionalMoveAtr < 0) {
-      addLog(`⛔ ${symbol}: [COUNTER-TREND VETO] Recent 1m candles are moving opposite to ${direction} (${directionalMoveAtr.toFixed(2)} ATR). Do not catch falling knife.`, "warn");
-      return { signal: "WAIT", reason: "COUNTER_TREND_CANDLE_BLOCK", p, w, ctx, institutional, entryQuality };
-   }
-
-   // 4. 30s Execution Tape Momentum Synchronization (Avoid entering when 30s tape is already reversing)
-   const pChange30s = w.futuresFlow?.priceChange30sPct;
-   if (Number.isFinite(pChange30s)) {
-      if (direction === "LONG" && pChange30s < -0.0001) {
-         addLog(`⛔ ${symbol}: [30S TAPE VETO] 30s micro-tape is declining (${(pChange30s * 100).toFixed(3)}%) against LONG entry.`, "warn");
-         return { signal: "WAIT", reason: "30S_TAPE_DECLINING", p, w, ctx, institutional, entryQuality };
-      }
-      if (direction === "SHORT" && pChange30s > 0.0001) {
-         addLog(`⛔ ${symbol}: [30S TAPE VETO] 30s micro-tape is rising (${(pChange30s * 100).toFixed(3)}%) against SHORT entry.`, "warn");
-         return { signal: "WAIT", reason: "30S_TAPE_RISING", p, w, ctx, institutional, entryQuality };
-      }
-   }
-
-   // 5. RSI Overbought / Oversold Exhaustion Guard
-   if (direction === "LONG" && p.rsi > 68) {
-      addLog(`⛔ ${symbol}: [RSI EXHAUSTION VETO] RSI ${p.rsi.toFixed(1)} > 68 (Overbought exhaustion).`, "warn");
-      return { signal: "WAIT", reason: "RSI_OVERBOUGHT_EXHAUSTION", p, w, ctx, institutional, entryQuality };
-   }
-   if (direction === "SHORT" && p.rsi < 32) {
-      addLog(`⛔ ${symbol}: [RSI EXHAUSTION VETO] RSI ${p.rsi.toFixed(1)} < 32 (Oversold exhaustion).`, "warn");
-      return { signal: "WAIT", reason: "RSI_OVERSOLD_EXHAUSTION", p, w, ctx, institutional, entryQuality };
-   }
-
-   // 6. Minimum 30s Executed Flow Liquidity Floor (Avoid dead chop & micro-penny noise)
-   const totalFlow30s = (w.futuresFlow?.buyQuote30s || w.futuresFlow?.buyQuote || 0) + (w.futuresFlow?.sellQuote30s || w.futuresFlow?.sellQuote || 0);
-   if (totalFlow30s < 3000) {
-      addLog(`⛔ ${symbol}: [LIQUIDITY FLOOR VETO] 30s executed flow ($${totalFlow30s.toFixed(0)}) < $3,000 minimum institutional floor.`, "warn");
-      return { signal: "WAIT", reason: "LOW_MICRO_LIQUIDITY", p, w, ctx, institutional, entryQuality };
-   }
-
-   const rawInvalidation = institutional.metrics.invalidationLevel;
-   if (!Number.isFinite(rawInvalidation) || (direction === "LONG" ? rawInvalidation >= p.price : rawInvalidation <= p.price) || !(p.atr14 > 0)) {
-      addLog(`⛔ ${symbol}: Structural invalidation level is invalid; trade rejected.`, "warn");
-      return { signal: "WAIT", reason: "INVALID_STRUCTURAL_INVALIDATION", p, w, ctx, institutional };
-   }
-
-   // Calibrate structural invalidation with realistic 0.80 * ATR breathing room to prevent 70-second noise stopouts
-   const minSafeBuffer = waveAtr * 0.80;
-   const invalidation = direction === "LONG" 
-      ? Math.min(rawInvalidation, wavePrice - minSafeBuffer) 
-      : Math.max(rawInvalidation, wavePrice + minSafeBuffer);
-   institutional.metrics.invalidationLevel = invalidation;
    p.institutionalInvalidation = invalidation;
-
-   // ─── 7. PRE-ENTRY EXIT SIMULATION (ربط شروط الخروج بالدخول) ───
-   // Dry-run evaluateInstitutionalExit on current live price & flow:
-   // If the current market conditions would immediately trigger an EXIT or PROTECT action, DO NOT ENTER!
-   const preEntryExitCheck = evaluateInstitutionalExit({
-      direction,
-      price: wavePrice,
-      entry: wavePrice,
-      stop: invalidation,
-      structureInvalidated: false,
-      futuresFlow: w.futuresFlow || null,
-      fundingRate: Number.isFinite(w.fund) ? w.fund : null,
-      timestamp: Date.now()
-   });
-
-   if (preEntryExitCheck.action === "EXIT" || preEntryExitCheck.action === "PROTECT") {
-      addLog(`⛔ ${symbol}: [PRE-ENTRY EXIT SIMULATION VETO] Current executed flow already fails exit test (${preEntryExitCheck.action}): ${preEntryExitCheck.reasons.join(" | ")}. Entry aborted to prevent immediate exit.`, "warn");
-      return { signal: "WAIT", reason: "PRE_ENTRY_EXIT_CONDITION_ACTIVE", p, w, ctx, institutional, entryQuality };
-   }
-
-   // ─── 8. DELTA SAFETY MARGIN (منع الدخول على دلتا ضعيفة أو مقلوبة) ───
-   const deltaQuote = (w.futuresFlow?.buyQuote || 0) - (w.futuresFlow?.sellQuote || 0);
-   if (direction === "LONG" && deltaQuote <= 500) {
-      addLog(`⛔ ${symbol}: [DELTA MARGIN VETO] 1m net delta ($${deltaQuote.toFixed(0)}) is too weak/negative for LONG entry.`, "warn");
-      return { signal: "WAIT", reason: "WEAK_NET_DELTA_LONG", p, w, ctx, institutional, entryQuality };
-   }
-   if (direction === "SHORT" && deltaQuote >= -500) {
-      addLog(`⛔ ${symbol}: [DELTA MARGIN VETO] 1m net delta ($${deltaQuote.toFixed(0)}) is too weak/positive for SHORT entry.`, "warn");
-      return { signal: "WAIT", reason: "WEAK_NET_DELTA_SHORT", p, w, ctx, institutional, entryQuality };
-   }
-
-   // ─── 9. ANTI-PING-PONG & LOSS RE-ENTRY LOCK (منع فخ التردد العرضي والتداول العكسي السريع) ───
-   const pingPongCheck = isDirectionInAntiPingPong(symbol, direction);
-   if (pingPongCheck.blocked) {
-      addLog(`⛔ ${symbol}: [ANTI-PING-PONG VETO] ${pingPongCheck.reason}`, "warn");
-      return { signal: "WAIT", reason: pingPongCheck.reason, p, w, ctx, institutional, entryQuality };
-   }
-
-   // ─── 10. TREND STRUCTURE ALIGNMENT (منع الشورت في مسار صاعد ومنع الشراء في هبوط حاد) ───
-   // Phase 2 audit revealed 95% of losses came from repeated SHORTs against creeping bullish EMA structure
-   if (direction === "SHORT" && p.price > p.ema21 && p.ema21 > p.ema50) {
-      addLog(`⛔ ${symbol}: [TREND ALIGNMENT VETO] Cannot SHORT while 15m price ($${p.price.toFixed(4)}) is above bullish EMA stack (EMA21: $${p.ema21.toFixed(4)} > EMA50: $${p.ema50.toFixed(4)}).`, "warn");
-      return { signal: "WAIT", reason: "SHORT_INTO_BULLISH_EMA_STACK", p, w, ctx, institutional, entryQuality };
-   }
-   if (direction === "LONG" && p.price < p.ema21 && p.ema21 < p.ema50) {
-      addLog(`⛔ ${symbol}: [TREND ALIGNMENT VETO] Cannot LONG while 15m price ($${p.price.toFixed(4)}) is below bearish EMA stack (EMA21: $${p.ema21.toFixed(4)} < EMA50: $${p.ema50.toFixed(4)}).`, "warn");
-      return { signal: "WAIT", reason: "LONG_INTO_BEARISH_EMA_STACK", p, w, ctx, institutional, entryQuality };
-   }
-
-   // ─── 11. DEAD CHOP & COMPRESSED VOLATILITY VETO (منع التداول في نطاق ميت لا يغطي الرسوم) ───
-   const atrVolatilityPct = (p.atr14 / (p.price || 1));
-   if (atrVolatilityPct < 0.0018) {
-      addLog(`⛔ ${symbol}: [DEAD CHOP VETO] 15m ATR is only ${(atrVolatilityPct * 100).toFixed(3)}% of price (< 0.18% minimum floor). Move cannot clear spread/fees.`, "warn");
-      return { signal: "WAIT", reason: "DEAD_CHOP_LOW_VOLATILITY", p, w, ctx, institutional, entryQuality };
-   }
-
-   // ─── 12. CHOP & LOW-LIQUIDITY HIGH-BAR QUALITY GATE ───
-   // In low ADX or Asian dead-zone hours (AVOID_HOURS), require explosive confirmed breakout only
-   const currentUtcHour = new Date().getUTCHours();
-   const isLowLiquiditySession = AVOID_HOURS.includes(currentUtcHour);
-   if (isLowLiquiditySession && institutional.entryType !== "CONFIRMED_BREAKOUT") {
-      addLog(`⛔ ${symbol}: [SESSION CHOP VETO] During low-liquidity hours (${currentUtcHour}:00 UTC), only CONFIRMED_BREAKOUT setups are permitted. Speculative ignition blocked.`, "warn");
-      return { signal: "WAIT", reason: "LOW_LIQUIDITY_SESSION_IGNITION_BLOCKED", p, w, ctx, institutional, entryQuality };
-   }
-   if ((p.adx < 20 || (!p.HH_HL && !p.LH_LL)) && institutional.entryType !== "CONFIRMED_BREAKOUT") {
-      addLog(`⛔ ${symbol}: [CHOP FILTER] Market is in non-directional chop (ADX ${p.adx.toFixed(1)} < 20). Early ignition forbidden; requires confirmed breakout.`, "warn");
-      return { signal: "WAIT", reason: "CHOP_REQUIRES_CONFIRMED_BREAKOUT", p, w, ctx, institutional, entryQuality };
-   }
-
+   institutional.state = "BREAKOUT_CONFIRMED";
+   institutional.direction = direction;
+   institutional.canEnter = true;
+   institutional.entryType = "CONFIRMED_BREAKOUT";
+   institutional.metrics.invalidationLevel = invalidation;
+   institutional.reason = `BAIE ${adaptive.mode}: ${adaptive.reason}`;
+   institutional.evidenceFor.push("Symbol-local regime, executed flow and modeled cost qualify.");
+   const entryQuality = evaluateEntryQuality({
+      side: direction, price: wavePrice, atr: adaptive.stopDistance, now: Date.now(),
+      candles: waveCandles.slice(-3), flow:w.futuresFlow,
+      oiChange: w.oi_available ? w.oi_chg : null, oiPriceChange: w.p_chg,
+      cvd5mSlope: w.slope5, cvd15mSlope: w.slope15, cvd4hSlope: w.slope4h
+   }); // Diagnostics only; old global strategy vetoes are not used by BAIE.
    const reasoning: any = {
-      regime: p.HH_HL ? "TREND_UP" : p.LH_LL ? "TREND_DOWN" : "TRANSITION",
+      regime: adaptive.regime === "RANGE" ? "RANGE" : direction === "LONG" ? "TREND_UP" : "TREND_DOWN",
+      adaptive,
       location: {
          nearestResistance: p.res10,
          nearestSupport: p.sup10,
@@ -1214,7 +1076,7 @@ async function evaluateInstitutionalEntry(symbol: string, ctx: any, opts: { isBa
       orderBookAtEntry: institutional.dataQuality.orderBook ? w.orderBook : null,
       institutional
    };
-   const grade = { label: institutional.entryType === "CONFIRMED_BREAKOUT" ? "INSTITUTIONAL_CONFIRMED" : "INSTITUTIONAL_EARLY", risk: 0.007, mult: 1.0 };
+   const grade = { label: `BAIE_${adaptive.mode}`, risk: adaptive.risk, mult: 1.0 };
    if (direction === "LONG") apexPredatorStats.acceptedLongs++;
    else apexPredatorStats.acceptedShorts++;
 
@@ -1225,7 +1087,7 @@ async function evaluateInstitutionalEntry(symbol: string, ctx: any, opts: { isBa
    return {
       signal: direction,
       grade,
-      setupType: institutional.entryType === "EARLY_IGNITION" ? "INSTITUTIONAL_IGNITION" : "INSTITUTIONAL_BREAKOUT",
+      setupType: adaptive.mode === "RANGE_REVERSAL" ? "BOUNCE_SNIPER" : adaptive.mode === "TREND" ? "PULLBACK_SNIPER" : "INSTITUTIONAL_BREAKOUT",
       p, w, ctx, reasoning, institutional
    };
 }
@@ -1263,9 +1125,9 @@ function executeTrade(symbol: string, decision: any) {
 
       // MANDATORY SL FLOOR: Stop-loss must never be closer than 0.8 * ATR or 0.6% of entry
       const minSlDistance = Math.max(p.atr14 * 0.8, entry * 0.006);
-      const sl = Math.min(rawSl, entry - minSlDistance);
+      const sl = reasoning?.adaptive ? entry - reasoning.adaptive.stopDistance : Math.min(rawSl, entry - minSlDistance);
       const realSlDist = entry - sl;
-      if (realSlDist <= 0 || realSlDist < minSlDistance * 0.95) return;
+      if (!Number.isFinite(realSlDist) || realSlDist <= 0 || (!reasoning?.adaptive && realSlDist < minSlDistance * 0.95)) return;
       const initialSlDist = Math.abs(entry - sl);
 
       const tp1 = entry + (initialSlDist * TP1_R); // Quick Win TP1 (Banks 40% of trade)
@@ -1334,9 +1196,9 @@ function executeTrade(symbol: string, decision: any) {
 
       // MANDATORY SL FLOOR: Stop-loss must never be closer than 0.8 * ATR or 0.6% of entry
       const minSlDistance = Math.max(p.atr14 * 0.8, entry * 0.006);
-      const sl = Math.max(rawSl, entry + minSlDistance);
+      const sl = reasoning?.adaptive ? entry + reasoning.adaptive.stopDistance : Math.max(rawSl, entry + minSlDistance);
       const realSlDist = sl - entry;
-      if (realSlDist <= 0 || realSlDist < minSlDistance * 0.95) return;
+      if (!Number.isFinite(realSlDist) || realSlDist <= 0 || (!reasoning?.adaptive && realSlDist < minSlDistance * 0.95)) return;
       const initialSlDist = Math.abs(entry - sl);
 
       const tp1 = entry - (initialSlDist * TP1_R);
@@ -1426,6 +1288,19 @@ async function exitBrain(trade: any, ctx: any) {
    // Record trade journey periodic snapshot (MFE/MAE tracking)
    logTradeJourneySnapshot(t, price, t.pnl);
 
+   // BAIE positions use a hard stop first, before any flow-dependent exit logic.
+   if (t.reasoning?.adaptive) {
+      if ((t.direction === "LONG" && price <= t.sl) || (t.direction === "SHORT" && price >= t.sl)) {
+         closeTradeFull(t, "BAIE Hard Stop");
+         return;
+      }
+      const policy = t.reasoning.adaptive;
+      const signedMove = t.direction === "LONG" ? price-t.entry : t.entry-price;
+      if (policy.mode === "RANGE_REVERSAL" && signedMove >= policy.targetDistance) {
+         closeTradeFull(t, "BAIE Range Target");
+         return;
+      }
+   }
    // --- SEC 6.1: INSTITUTIONAL EXECUTED-FLOW EXIT ENGINE (NO SCORE) ---
    const institutionalInvalidation = Number.isFinite(t.institutionalInvalidationLevel)
       ? t.institutionalInvalidationLevel
