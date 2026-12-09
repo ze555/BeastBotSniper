@@ -153,7 +153,7 @@ function closeSockets() {
 }
 function connectShard(symbols: string[]) {
   const streams = symbols.map(s => `${s.toLowerCase()}@aggTrade`).join("/");
-  const state: SocketState = { socket: new WebSocket(`wss://fstream.binance.com/stream?streams=${streams}`) };
+  const state: SocketState = { socket: new WebSocket(`wss://fstream.binance.com/market/stream?streams=${streams}`) };
   sockets.push(state);
   state.socket.on("message", raw => {
     try {
@@ -184,7 +184,7 @@ function connectShard(symbols: string[]) {
   });
 }
 function connectLiquidationStream() {
-  const socket = new WebSocket("wss://fstream.binance.com/ws/!forceOrder@arr");
+  const socket = new WebSocket("wss://fstream.binance.com/market/ws/!forceOrder@arr");
   liquidationSocket = socket;
   const state: SocketState = { socket };
   sockets.push(state);
@@ -237,5 +237,5 @@ export function stopFuturesWaveFeed() {
   liquidationSocket = null;
 }
 export function getFuturesWaveFeedStatus() {
-  return { configured: started, symbols: configuredSymbols ? configuredSymbols.split(",").length : 0, connections: sockets.length, liquidationFeedConnected: Boolean(liquidationSocket && liquidationSocket.readyState === WebSocket.OPEN) };
+  return { configured: started, symbols: configuredSymbols ? configuredSymbols.split(",").length : 0, connections: sockets.filter(s => s.socket.readyState === WebSocket.OPEN).length, liquidationFeedConnected: Boolean(liquidationSocket && liquidationSocket.readyState === WebSocket.OPEN) };
 }
