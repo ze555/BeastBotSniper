@@ -1,0 +1,15 @@
+import assert from "node:assert/strict";
+import { adaptiveDecision } from "./adaptiveDecision.js";
+const now=1_800_000_000_000;
+const candles=Array.from({length:30},(_,i)=>({open:100+i*.15,close:100+i*.15+.10,high:100+i*.15+.20,low:100+i*.15-.10,volume:100,quoteVolume:10000}));
+const snap={timestamp:now,price:candles.at(-1)!.close,candles,futuresFlow:{buyQuote:8000,sellQuote:2000,buyQuote1m:16000,sellQuote1m:4000,tradeCount:30,observedAt:now,priceChange30sPct:.002,source:"BINANCE_AGG_TRADES"},orderBook:{bidNotional:50000,askNotional:50000,spreadBps:3,observedAt:now,source:"BINANCE_DEPTH"},btcChange:0};
+assert.equal(adaptiveDecision({...snap,futuresFlow:null}).side,"WAIT");
+assert.equal(adaptiveDecision({...snap,orderBook:{...snap.orderBook,observedAt:now-9000}}).side,"WAIT");
+assert.equal(adaptiveDecision({...snap,orderBook:{...snap.orderBook,spreadBps:40}}).side,"WAIT");
+assert.equal(adaptiveDecision({...snap,candles:[]}).side,"WAIT");
+assert.equal(adaptiveDecision(snap).side,"LONG");
+const mirror={...snap,price:200-snap.price,candles:candles.map(c=>({...c,open:200-c.open,close:200-c.close,high:200-c.low,low:200-c.high})),futuresFlow:{...snap.futuresFlow,buyQuote:2000,sellQuote:8000,buyQuote1m:4000,sellQuote1m:16000,priceChange30sPct:-.002}};
+assert.equal(adaptiveDecision(mirror).side,"SHORT");
+assert.equal(adaptiveDecision({...snap,futuresFlow:{...snap.futuresFlow,observedAt:now-31000}}).side,"WAIT");
+assert.equal(adaptiveDecision({...snap,price:NaN}).side,"WAIT");
+console.log("8 adaptive decision assertions passed");
