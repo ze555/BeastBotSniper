@@ -24,10 +24,10 @@ export function setup(frames,btc){
  const conflict=h.trend===-s&&m.trend===-s;
  const btcConflict=btc?.m?.trend===-s&&btc?.f?.trend===-s;
  let mode=null,regime=m.trend===1?"TREND_UP":m.trend===-1?"TREND_DOWN":"RANGE";
- if(breakout&&impulse&&(macro||independent)&&(!conflict||independent)){mode=f.compression<.75?"SQUEEZE":"EXPANSION";regime=s>0?"EXPANSION_UP":"EXPANSION_DOWN";}
+ if(h.trend===-s&&m.trend===s&&breakout&&impulse){mode="REVERSAL";regime=s>0?"REVERSAL_UP":"REVERSAL_DOWN";}
+ else if(breakout&&impulse&&(macro||independent)&&(!conflict||independent)){mode=f.compression<.75?"SQUEEZE":"EXPANSION";regime=s>0?"EXPANSION_UP":"EXPANSION_DOWN";}
  else if(macro&&!conflict&&s*f.move>=.1&&s*(e.cl-e.fast)>=0&&s*(f.cl-f.fast)>=-.25*f.atr&&Math.abs(e.move)<2.5){mode="TREND_PULLBACK";}
  else if(!h.trend&&!m.trend&&f.hi-f.lo>=5*f.atr&&((s>0&&f.location<.3)||(s<0&&f.location>.7))&&s*f.move>.25&&s*(e.cl-e.open)>0){mode="RANGE_REVERSAL";}
- else if(!conflict&&h.trend===-s&&m.trend===s&&breakout&&impulse){mode="REVERSAL";}
  if(!mode)return {side:0,regime,reason:"NO_REGIME_EDGE"};
  if(btcConflict&&!independent)return {side:0,regime,reason:"BTC_CONFLICT"};
  if(Math.abs(e.move)>3||Math.abs(f.move)>4)return {side:0,regime,reason:"CHASE_RISK"};
