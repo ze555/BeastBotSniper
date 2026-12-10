@@ -1,4 +1,5 @@
-// Price-only independent futures experiment. No L2/flow fabrication.\nfunction runResearch(input,options={}){
+// Price-only independent futures experiment. No L2/flow fabrication.
+function runResearch(input,options={}){
  const modes=["BREAKOUT","PULLBACK","RANGE","SQUEEZE"];
  const fee=options.fee??.0004,slip=options.slip??.0002,funding=options.funding??.0001;
  const median=v=>[...v].sort((a,b)=>a-b)[Math.floor(v.length/2)];
@@ -25,7 +26,7 @@
    let cash=capital,pos=null,orders=[],curve=[],peak=capital,dd=0;
    function close(price,i,why){
       const fill=price*(1-pos.s*slip),gross=pos.s*(fill-pos.entry)*pos.q;
-      const costs=fee*(pos.entry+fill)*pos.q+pos.q*pos.entry*funding*Math.ceil(Math.max(0,i-pos.i)/8);
+      const costs=fee*(pos.entry+fill)*pos.q+pos.q*pos.entry*funding*Math.ceil(Math.max(0,i-pos.i)*(options.barHours??1)/8);
       const pnl=gross-costs;
       cash+=pnl;orders.push({pnl,mode,regime:pos.regime,side:pos.s>0?"LONG":"SHORT",reason:why,t:a[i][0]});pos=null;
    }
@@ -60,14 +61,21 @@
    const a=input[s],cut=Math.floor(a.length*.6),begin=49;
    const train=modes.map(m=>({mode:m,...sim(a,m,begin,cut,capital)}));
    const qualified=train.filter(x=>x.n>=8&&x.pnl>0&&x.pf!==null&&x.pf>=1.15).sort((x,y)=>y.pnl-x.pnl);
-   const chosen=qualified[0]?.mode??"CASH";
+   const chosen=options.frozen?.[s]??qualified[0]?.mode??"CASH";
    const compact=x=>({n:x.n,w:x.w,pnl:x.pnl,pf:x.pf,dd:x.dd});
    const holdout={};
    for(const m of modes){const r=sim(a,m,cut,a.length,capital);holdout[m]=compact(r);accumulate(m,r);}
    const ad=sim(a,chosen,cut,a.length,capital);accumulate("ADAPTIVE",ad);
-   report.selected.push({symbol:s,mode:chosen,train:chosen==="CASH"?null:compact(qualified[0]),test:compact(ad)});
-   report.symbols[s]={bars:a.length,start:new Date(a[0][0]).toISOString(),split:new Date(a[cut][0]).toISOString(),end:new Date(a.at(-1)[0]+3600000).toISOString(),train:Object.fromEntries(train.map(x=>[x.mode,compact(x)])),holdout};
+   report.selected.push({symbol:s,mode:chosen,train:chosen==="CASH"?null:compact(train.find(x=>x.mode===chosen)),test:compact(ad)});
+   report.symbols[s]={bars:a.length,start:new Date(a[0][0]).toISOString(),split:new Date(a[cut][0]).toISOString(),end:new Date(a.at(-1)[0]+(options.barHours??1)*3600000).toISOString(),train:Object.fromEntries(train.map(x=>[x.mode,compact(x)])),holdout};
  }
  for(const v of Object.values(report.totals)){v.pf=v.gl?v.gp/v.gl:v.gp?null:0;let peak=1000,dd=0;const counts={};for(const s of keys){const a=input[s];for(const b of a.slice(Math.floor(a.length*.6)))counts[b[0]]=(counts[b[0]]||0)+1;}for(const [t,e] of Object.entries(v.curveByTime).sort((a,b)=>Number(a[0])-Number(b[0]))){if(counts[t]!==keys.length)continue;peak=Math.max(peak,e);dd=Math.max(dd,(peak-e)/peak);}v.dd=dd;delete v.curveByTime;}
  return report;
-}\nexport { runResearch };\nconst end=Number(process.argv[2]||1796886000000);\nconst syms=["BTCUSDT","ETHUSDT","SOLUSDT","XRPUSDT","ZETAUSDT","EDENUSDT","FIGHTUSDT","POWERUSDT"];\nconst data={};\nfor(const s of syms){try{const u=`https://api.bitget.com/api/v2/mix/market/candles?symbol=${s}&granularity=1H&productType=USDT-FUTURES&limit=1000&endTime=${end}`;const r=await fetch(u);if(!r.ok)throw Error(String(r.status));const j=await r.json();const a=j.data.map(x=>x.map(Number)).filter(x=>x.length>=6&&x.every(Number.isFinite)&&x[0]+3600000<=end&&x[3]>0&&x[2]>=x[3]);const d=[...new Map(a.map(x=>[x[0],x])).values()].sort((a,b)=>a[0]-b[0]);if(d.length>=400&&d.slice(1).every((x,i)=>x[0]-d[i][0]===3600000))data[s]=d;else console.error(s,"insufficient or gapped");}catch(e){console.error(s,String(e));}}\nconsole.log(JSON.stringify({base:runResearch(data),stress:runResearch(data,{fee:.0006,slip:.0004,funding:.0002})},null,2));\n
+}
+export { runResearch };
+const end=Number(process.argv[2]||1796886000000);
+const syms=["BTCUSDT","ETHUSDT","SOLUSDT","XRPUSDT","ZETAUSDT","EDENUSDT","FIGHTUSDT","POWERUSDT"];
+const data={};
+for(const s of syms){try{const u=`https://api.bitget.com/api/v2/mix/market/candles?symbol=${s}&granularity=1H&productType=USDT-FUTURES&limit=1000&endTime=${end}`;const r=await fetch(u);if(!r.ok)throw Error(String(r.status));const j=await r.json();const a=j.data.map(x=>x.map(Number)).filter(x=>x.length>=6&&x.every(Number.isFinite)&&x[0]+3600000<=end&&x[3]>0&&x[2]>=x[3]);const d=[...new Map(a.map(x=>[x[0],x])).values()].sort((a,b)=>a[0]-b[0]);if(d.length>=400&&d.slice(1).every((x,i)=>x[0]-d[i][0]===3600000))data[s]=d;else console.error(s,"insufficient or gapped");}catch(e){console.error(s,String(e));}}
+const base=runResearch(data); const frozen=Object.fromEntries(base.selected.map(x=>[x.symbol,x.mode]));
+console.log(JSON.stringify({base,stress:runResearch(data,{fee:.0006,slip:.0004,funding:.0002,frozen})},null,2));
