@@ -1,0 +1,33 @@
+name: EPDE basic risk guard tests
+on:
+  push:
+    branches: [main, "feat/epde-*"]
+    paths:
+      - "scripts/epde-btc-guard.mjs"
+      - "scripts/epde-paper.mjs"
+      - "scripts/epde-runtime.mjs"
+      - "scripts/epde.test.mjs"
+      - ".github/workflows/epde-risk-guard.yml"
+  pull_request:
+    paths:
+      - "scripts/epde-btc-guard.mjs"
+      - "scripts/epde-paper.mjs"
+      - "scripts/epde-runtime.mjs"
+      - "scripts/epde.test.mjs"
+      - ".github/workflows/epde-risk-guard.yml"
+jobs:
+  basic-epde:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Check syntax and run standalone EPDE unit tests
+        run: |
+          node --check scripts/epde-btc-guard.mjs
+          node --check scripts/epde-paper.mjs
+          node --check scripts/epde-runtime.mjs
+          node --test scripts/epde.test.mjs
