@@ -103,7 +103,7 @@ test('V2 BTC guard requires adaptive 20bps move, 12% taker pressure and two alt 
   assert.equal(c.altConfirmation.count,3);
   assert.equal(obs(t+20_000,btc,{...alt,spot:.1,futures:.1}).confirmed,false);
   assert.equal(obs(t+25_000).confirmed,false);
-  assert.equal(g.observe('AVAXUSDT',1,t,btc,500,t,alt).reason,'BTC_WARNING_ONLY');
+  assert.equal(g.observe('AVAXUSDT',1,t,btc,300,t,alt).reason,'BTC_WARNING_ONLY');
 });
 test('V2 BTC guard validates short direction, missing flow and stale confirmation cadence',async()=>{
   const {createBtcReversalGuard}=await import('./epde-btc-guard.mjs');
@@ -133,7 +133,7 @@ test('V2 paper profit lock activates at net 0.5R and existing stop remains for l
   assert.ok(enabled.state.positions.ETHUSDT.peakNetR>=.5);
   assert.equal(old.state.positions.ETHUSDT.stop,p.stop);
   const locked=enabled.state.positions.ETHUSDT.stop;
-  const retreat={...q,bid:locked-.02,ask:locked-.01,at:t+10_000};
+  const retreat={...q,bid:locked-.001,ask:locked+.009,at:t+10_000};
   const closed=stepLedger(enabled.state,'ETHUSDT',retreat,{protectProfit:true},t+10_000,fees);
   assert.equal(closed.closed.reason,'TRAIL_STOP');
   assert.ok(closed.closed.pnl>0);
