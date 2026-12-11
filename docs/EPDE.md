@@ -26,3 +26,31 @@ tables in the SQLite file already selected by BAIE. It never resets BAIE.
 
 Verification: npm run build; npm test. Integration smoke uses actual public
 Binance data, temp SQLite, and the same npm start entry point as Railway.
+
+## EPDE v2
+By default EPDE v2 uses Binance's routed public diff-depth stream (100 ms),
+routed market streams for executed futures aggregate trades, mark/funding and
+forced orders, and the market-data-only spot aggregate trades stream. Order
+book entries require a REST snapshot bridged to sequential diffs; a gap
+invalidates the quote until resynced. REST is used for closed candles and
+round-robin OI (~50 s per symbol before delays). A REST price fallback only
+manages existing stops, never triggers a v2 entry. There is no claim that
+reported forced-order snapshots comprise the full liquidation tape.
+
+A rolling per-symbol percentile model produces LONG and SHORT scores, requires
+an observed pressure phase before a price trigger and classifies expansion
+and forced-order reversals separately. Evaluation is every five seconds,
+distinct from data ingress frequency. Cold or gapped input fails closed for
+new positions; existing stops still run whenever a valid bid/ask is available.
+EPDE LONG+SHORT keeps its original tables. The SHORT-only comparison starts
+at 1,000 USDT and stores its own positions and fills. BAIE remains unchanged.
+The existing EPDE dashboard displays scores and positions for both ledgers.
+
+A capped one-minute sampled archive begins at deployment (maximum 32 days,
+payload cap ~90 MiB, with SQLite overhead); GET /api/epde/coverage reports its
+actual observed coverage. Replay command: node scripts/epde-replay.mjs FILE 30.
+It refuses insufficient coverage instead of synthesizing missing fills,
+funding or historical order books. Even with enough coverage, this is a
+sampled replay, not tick-equivalent. Up to 90 days needs an independently
+sourced longer dataset compatible with the same schema. EPDE_STREAM=0 is an
+explicit rollback to the prior REST EPDE signals, not an automatic fallback.

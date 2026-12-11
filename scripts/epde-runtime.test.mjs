@@ -31,6 +31,8 @@ test('one SQLite file: restart preserves both BAIE and EPDE, trade closes stay s
    assert.equal((await store.recent()).length,1);
    assert.equal((await store.recent())[0].pnl,-3);
    assert.deepEqual(await store.pending(),[]);
+   const short=epdeStore(db,true);assert.equal((await short.init(NOW+200_000)).cash,1000);
+   assert.equal((await store.init(NOW+200_000)).cash,997);
  } finally {if(db)await close(db);await rm(dir,{recursive:true,force:true});}
 });
 test('funding signs are correct and repeat timestamps are not applied twice',()=>{

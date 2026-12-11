@@ -89,7 +89,7 @@ export function stepLedger(original,symbol,q,signal,now,{fee,slip}) {
     const reason=protectCrossed?(p.stop===p.initialStop?'STOP':'TRAIL_STOP'):
       now-p.openedAt>=4*60*MIN?'TIME_LIMIT':
       opposing||(weak&&signal?.barAt>p.openedAt&&r>=.35)?'FLOW_REVERSAL':null;
-    if(!reason&&r>=.85) {
+    if(!reason&&(r>=.85||signal?.kind&&signal?.phase!=='DATA_UNAVAILABLE'&&r>.45&&weak)) {
       const base=p.entry+p.side*(p.entry*2*fee+Math.max(0,next.fundingPaid??0)/p.qty);
       const trail=px-p.side*.75*p.risk;
       next.stop=p.side>0?Math.max(p.stop,base,trail):Math.min(p.stop,base,trail);
@@ -125,7 +125,7 @@ export function stepLedger(original,symbol,q,signal,now,{fee,slip}) {
   const cost=entry*(2*fee+2*slip)+(q.ask-q.bid);
   if(risk<cost*1.5||risk/entry>.025) return answer('COST_OR_VOLATILITY',state);
   const available=state.cash-total(positions.map(x=>x.margin));
-  const budget=Math.min(state.cash*.005,state.cash*.025-total(positions.map(x=>x.qty*(x.risk+x.entry*(2*fee+slip)))));
+  const budget=Math.min(state.cash*.005*(signal.riskScale??1),state.cash*.025-total(positions.map(x=>x.qty*(x.risk+x.entry*(2*fee+slip)))));
   const qty=Math.min(budget/(risk+cost),available*.95*LEVERAGE/entry,state.cash*.12*LEVERAGE/entry,
     (side>0?q.askQty:q.bidQty)*.2);
   if(!finite(qty)||qty<=0||qty*entry<10) return answer('CAPITAL_OR_DEPTH_LIMIT',state);
