@@ -205,7 +205,7 @@ export function createEPDE(store,{read=binancePublic(),clock=Date.now,watch=WATC
           if(row)captured.push(row);
         }
         if(brain&&liveFeatures&&q&&enabled)brainChanged=observeBrain(brain,symbol,liveFeatures,q,clock())||brainChanged;
-        const signal=online?brainDecision(brain,liveFeatures,q,barAt,p):stream?{...model.examine(symbol,liveFeatures),barAt,flow:ls&&lf?{spot:ls.imbalance,futures:lf.imbalance}:null}:
+        const signal=online?brainDecision(brain,liveFeatures,q,barAt,p,{ensemble:process.env.EPDE_AI_ENSEMBLE!=='0'}):stream?{...model.examine(symbol,liveFeatures),barAt,flow:ls&&lf?{spot:ls.imbalance,futures:lf.imbalance}:null}:
           {...choosePressure(features),barAt,flow:c?{spot:c.s.flow,futures:c.f.flow}:null};
         if(p&&stream)signal.lifecycle=positionLifecycle(p.side,liveFeatures);
         if(p && validQuote(q,clock())) {
@@ -226,7 +226,7 @@ export function createEPDE(store,{read=binancePublic(),clock=Date.now,watch=WATC
         if(result.closed)changed.push(result.closed);
         decisions[symbol]={phase:signal.phase,direction:signal.side>0?'LONG':signal.side<0?'SHORT':null,
           score:signal.score,signalReason:signal.reason,action:!p&&shortOnly&&signal.side>0?'SHORT_ONLY_ACCOUNT':!p&&!mayEnter&&signal.side?'WAIT_FOR_DATA_OR_FUNDING':result.reason,
-          projections:signal.projections??null,ready:signal.ready??null,learning,learningContext:context,lifecycle:signal.lifecycle??null,barAt:barAt??null,longScore:signal.longScore??null,shortScore:signal.shortScore??null,kind:signal.kind??null,samples:signal.samples??null,
+          projections:signal.projections??null,ready:signal.ready??null,expert:signal.expert??null,expertWeights:signal.expertWeights??null,regimeAffinity:signal.regimeAffinity??null,reference:signal.reference??null,learning,learningContext:context,lifecycle:signal.lifecycle??null,barAt:barAt??null,longScore:signal.longScore??null,shortScore:signal.shortScore??null,kind:signal.kind??null,samples:signal.samples??null,
           spot:ls?.imbalance??c?.s?.flow??null,futures:lf?.imbalance??c?.f?.flow??null,oiAcceleration:oi?.accel??c?.oi??null,
           rvol:c?.f.rvol??null,book:q?.book??null};
       }
