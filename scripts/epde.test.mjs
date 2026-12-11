@@ -51,3 +51,36 @@ test('closed candle frame excludes current candle and rejects a gap',()=>{
   assert.equal(candleFrame(rows,t).at,t);
   assert.equal(candleFrame(rows.filter((_,i)=>i!==25),t),null);
 });
+
+test('BTC one-minute reversal guard ignores noise, verifies persistence, and closes basic EPDE without flipping',async()=>{
+  const {createBtcReversalGuard}=await import('./epde-btc-guard.mjs');
+  const g=createBtcReversalGuard();
+  const btc={ret:-.002,imbalance:-.15,price:100000};
+  const r=(ts,b=btc)=>g.observe('ETHUSDT',1,t,b,100,ts);
+  assert.equal(r(t).confirmed,false);
+  assert.equal(r(t+5_000).confirmed,false);
+  assert.equal(r(t+10_000).confirmed,false);
+  const confirmed=r(t+15_000);
+  assert.equal(confirmed.confirmed,true);
+  assert.equal(confirmed.threshold,.0015);
+  const entry=stepLedger(newLedger(t),'ETHUSDT',market,signal,t,settings);
+  const closed=stepLedger(entry.state,'ETHUSDT',{...market,at:t+15_000},
+    {btcReversal:confirmed},t+15_000,settings);
+  assert.equal(closed.reason,'BTC_REGIME_REVERSAL');
+  assert.equal(closed.closed.btcReversalEvidence.confirmed,true);
+  assert.equal(Object.keys(closed.state.positions).length,0);
+  assert.equal(r(t+20_000,{...btc,imbalance:.1}).confirmed,false);
+  assert.equal(r(t+25_000).confirmed,false);
+  assert.equal(g.observe('AVAXUSDT',-1,t,{...btc,ret:.002,imbalance:.2},100,t).confirmed,false);
+});
+test('BTC guard raises threshold with volatility, resets after stale gap, and never exits on unavailable data',async()=>{
+  const {createBtcReversalGuard}=await import('./epde-btc-guard.mjs');
+  const g=createBtcReversalGuard();
+  const weak={ret:-.0016,imbalance:-.20,price:100000};
+  assert.equal(g.observe('LINKUSDT',1,t,weak,600,t).confirmed,false);
+  const strong={...weak,ret:-.004};
+  assert.equal(g.observe('LINKUSDT',1,t,strong,600,t+5_000).confirmed,false);
+  assert.equal(g.observe('LINKUSDT',1,t,strong,600,t+30_000).confirmed,false);
+  assert.equal(g.observe('LINKUSDT',1,t,null,600,t+35_000).confirmed,false);
+  assert.equal(g.observe('LINKUSDT',1,t,strong,600,t+40_000).confirmed,false);
+});

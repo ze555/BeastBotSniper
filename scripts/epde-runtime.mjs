@@ -3,6 +3,7 @@ import {marketContext,learnDecision} from './epde-learning.mjs';
 import {candleFrame, choosePressure, newLedger, stepLedger, validQuote, settlement} from './epde-paper.mjs';
 import {deflateRawSync} from 'node:zlib';
 import {PressureModel,positionLifecycle} from './epde-pressure.mjs';
+import {createBtcReversalGuard} from './epde-btc-guard.mjs';
 const F='https://fapi.binance.com', S='https://data-api.binance.vision';
 export const WATCH=['BTCUSDT','ETHUSDT','SOLUSDT','XRPUSDT','BNBUSDT','DOGEUSDT','ADAUSDT','LINKUSDT','AVAXUSDT','LTCUSDT'];
 const MIN=60_000, SETTINGS={fee:.0005,slip:.0002};
@@ -96,7 +97,7 @@ export function observedRow(symbol,quote,features,observedAt){
 }
 export function createEPDE(store,{read=binancePublic(),clock=Date.now,watch=WATCH,stream=null,oiSampler=null,shortOnly=false,online=false}={}) {
   let state=null,error=null,lastSuccess=null,lastCheck=null,working=false,pending=0;
-  const frames=new Map(), decisions={}, quotes={}, model=new PressureModel();
+  const frames=new Map(), decisions={}, quotes={}, model=new PressureModel(), btcGuard=createBtcReversalGuard();
   let learningHistory=[];const adaptive=!!stream&&!shortOnly&&!online&&process.env.EPDE_LEARNING!=='0';
   async function refreshLearning(){if(adaptive&&store.learningHistory)try{learningHistory=await store.learningHistory();}catch(e){learningHistory=[];console.error('[EPDE learning]',e.message);}}
   let active=new Set(), universeAt=0, lastRecorded=-1;
@@ -208,11 +209,15 @@ export function createEPDE(store,{read=binancePublic(),clock=Date.now,watch=WATC
         const signal=online?brainDecision(brain,liveFeatures,q,barAt,p,{ensemble:process.env.EPDE_AI_ENSEMBLE!=='0'}):stream?{...model.examine(symbol,liveFeatures),barAt,flow:ls&&lf?{spot:ls.imbalance,futures:lf.imbalance}:null}:
           {...choosePressure(features),barAt,flow:c?{spot:c.s.flow,futures:c.f.flow}:null};
         if(p&&stream)signal.lifecycle=positionLifecycle(p.side,liveFeatures);
+        // Basic EPDE only: confirm BTC's adverse 60-second move continuously
+        // before closing an existing altcoin position. Never auto-flip.
+        if(p&&stream&&!shortOnly&&!online&&symbol!=='BTCUSDT')
+          signal.btcReversal=btcGuard.observe(symbol,p.side,p.openedAt,btc,f.BTCUSDT?.f.atr,clock());
         if(p && validQuote(q,clock())) {
           const px=(p.side>0?q.bid:q.ask)*(1-p.side*SETTINGS.slip);
           // Funding does not gate protective exits. If settlement cannot be read,
           // mark the close provisional and reconcile later, without inventing a rate.
-          if(p.side*(px-p.stop)<=0||clock()-p.openedAt>=4*60*MIN||signal.side===-p.side||signal.learnedExit||
+          if(p.side*(px-p.stop)<=0||signal.btcReversal?.confirmed||clock()-p.openedAt>=4*60*MIN||signal.side===-p.side||signal.learnedExit||
              (p.side*(px-p.entry)/p.risk>=.35&&p.side*signal.flow?.spot<-.08&&p.side*signal.flow?.futures<-.10)) {
             q.settlements=await funding(symbol,p.fundingCursor,clock()).catch(()=>null);
           }
@@ -224,9 +229,10 @@ export function createEPDE(store,{read=binancePublic(),clock=Date.now,watch=WATC
         const result=stepLedger(next,symbol,q,p||mayEnter?signal:null,clock(),SETTINGS);
         next=result.state;
         if(result.closed)changed.push(result.closed);
+        if(!next.positions[symbol])btcGuard.reset(symbol);
         decisions[symbol]={phase:signal.phase,direction:signal.side>0?'LONG':signal.side<0?'SHORT':null,
           score:signal.score,signalReason:signal.reason,action:!p&&shortOnly&&signal.side>0?'SHORT_ONLY_ACCOUNT':!p&&!mayEnter&&signal.side?'WAIT_FOR_DATA_OR_FUNDING':result.reason,
-          projections:signal.projections??null,ready:signal.ready??null,expert:signal.expert??null,expertWeights:signal.expertWeights??null,regimeAffinity:signal.regimeAffinity??null,reference:signal.reference??null,learning,learningContext:context,lifecycle:signal.lifecycle??null,barAt:barAt??null,longScore:signal.longScore??null,shortScore:signal.shortScore??null,kind:signal.kind??null,samples:signal.samples??null,
+          projections:signal.projections??null,ready:signal.ready??null,expert:signal.expert??null,expertWeights:signal.expertWeights??null,regimeAffinity:signal.regimeAffinity??null,reference:signal.reference??null,learning,learningContext:context,lifecycle:signal.lifecycle??null,btcReversal:signal.btcReversal??null,barAt:barAt??null,longScore:signal.longScore??null,shortScore:signal.shortScore??null,kind:signal.kind??null,samples:signal.samples??null,
           spot:ls?.imbalance??c?.s?.flow??null,futures:lf?.imbalance??c?.f?.flow??null,oiAcceleration:oi?.accel??c?.oi??null,
           rvol:c?.f.rvol??null,book:q?.book??null};
       }

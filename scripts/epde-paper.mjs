@@ -88,6 +88,7 @@ export function stepLedger(original,symbol,q,signal,now,{fee,slip}) {
     const protectCrossed=p.side*(px-p.stop)<=0;
     const reason=protectCrossed?(p.stop===p.initialStop?'STOP':'TRAIL_STOP'):
       now-p.openedAt>=4*60*MIN?'TIME_LIMIT':
+      signal?.btcReversal?.confirmed?'BTC_REGIME_REVERSAL':
       signal?.learnedExit?'AI_EDGE_DECAY':opposing||(weak&&signal?.barAt>p.openedAt&&r>=.35)?'FLOW_REVERSAL':null;
     if(!reason&&(r>=.85||r>.45&&(weak||signal?.lifecycle==='EXHAUSTION'))) {
       const base=p.entry+p.side*(p.entry*2*fee+Math.max(0,next.fundingPaid??0)/p.qty);
@@ -102,7 +103,7 @@ export function stepLedger(original,symbol,q,signal,now,{fee,slip}) {
     const pnl=pnlBeforeFunding-(next.fundingPaid??0);
     const closed={symbol,side:p.side,openedAt:p.openedAt,closedAt:now,entry:p.entry,exit:px,
       qty:p.qty,fees:feeCost,funding:next.fundingPaid??0,fundingPending:!funding,pnlBeforeFunding,pnl,
-      mfeR:next.mfeR,maeR:next.maeR,reason,score:p.score,fundingCursor:next.fundingCursor,learningContext:p.learningContext??null,initialRiskCash:p.risk*p.qty};
+      mfeR:next.mfeR,maeR:next.maeR,reason,score:p.score,btcReversalEvidence:reason==='BTC_REGIME_REVERSAL'?signal?.btcReversal:null,fundingCursor:next.fundingCursor,learningContext:p.learningContext??null,initialRiskCash:p.risk*p.qty};
     return answer(reason,{...original,positions,cash:original.cash+pnl,
       lastExit:{...original.lastExit,[symbol]:now},trades:original.trades+1,
       wins:original.wins+Number(pnl>0),grossProfit:original.grossProfit+Math.max(pnl,0),
