@@ -102,7 +102,7 @@ export function stepLedger(original,symbol,q,signal,now,{fee,slip}) {
     const pnl=pnlBeforeFunding-(next.fundingPaid??0);
     const closed={symbol,side:p.side,openedAt:p.openedAt,closedAt:now,entry:p.entry,exit:px,
       qty:p.qty,fees:feeCost,funding:next.fundingPaid??0,fundingPending:!funding,pnlBeforeFunding,pnl,
-      mfeR:next.mfeR,maeR:next.maeR,reason,score:p.score,fundingCursor:next.fundingCursor};
+      mfeR:next.mfeR,maeR:next.maeR,reason,score:p.score,fundingCursor:next.fundingCursor,learningContext:p.learningContext??null,initialRiskCash:p.risk*p.qty};
     return answer(reason,{...original,positions,cash:original.cash+pnl,
       lastExit:{...original.lastExit,[symbol]:now},trades:original.trades+1,
       wins:original.wins+Number(pnl>0),grossProfit:original.grossProfit+Math.max(pnl,0),
@@ -131,6 +131,6 @@ export function stepLedger(original,symbol,q,signal,now,{fee,slip}) {
   if(!finite(qty)||qty<=0||qty*entry<10) return answer('CAPITAL_OR_DEPTH_LIMIT',state);
   const stop=entry-side*risk;
   const position={symbol,side,entry,qty,margin:entry*qty/LEVERAGE,openedAt:now,score:signal.score,
-    risk,stop,initialStop:stop,fundingPaid:0,fundingCursor:now,mfeR:0,maeR:0};
+    risk,stop,initialStop:stop,learningContext:signal.learningContext??null,fundingPaid:0,fundingCursor:now,mfeR:0,maeR:0};
   return answer('PAPER_OPEN',{...state,positions:{...state.positions,[symbol]:position}});
 }

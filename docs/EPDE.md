@@ -54,3 +54,6 @@ funding or historical order books. Even with enough coverage, this is a
 sampled replay, not tick-equivalent. Up to 90 days needs an independently
 sourced longer dataset compatible with the same schema. EPDE_STREAM=0 is an
 explicit rollback to the prior REST EPDE signals, not an automatic fallback.
+
+## Adaptive decision layer (paper only)
+EPDE full v2 logs entry direction, market kind and BTC/ETH context, then learns from settled net PnL in initial-risk units. It uses at most 1,000 recent settled closes and a 90-day time window. At least 30 training and 15 later validation outcomes, spanning at least five and three distinct close days respectively, are required; training closes must precede validation entries. Both day-clustered estimates must be negative under a conservative two-standard-error heuristic before reducing new risk by half. This is not a calibrated confidence interval or profitability claim. No leverage increase, no change to existing stops, no funding-pending outcomes, no synthetic history. SHORT comparator and BAIE keep their original sizing. EPDE_LEARNING=0 disables the layer. /api/epde includes learning state and per-symbol explanations. Existing pre-context trades are excluded. This is adaptive sizing, not retraining the pressure weights or a validated walk-forward replay.
