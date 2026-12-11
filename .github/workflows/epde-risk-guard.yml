@@ -6,6 +6,8 @@ on:
       - "scripts/epde-btc-guard.mjs"
       - "scripts/epde-paper.mjs"
       - "scripts/epde-runtime.mjs"
+      - "scripts/epde-shadow-exit.mjs"
+      - "scripts/epde-shadow-exit.test.mjs"
       - "scripts/epde.test.mjs"
       - ".github/workflows/epde-risk-guard.yml"
   pull_request:
@@ -13,6 +15,8 @@ on:
       - "scripts/epde-btc-guard.mjs"
       - "scripts/epde-paper.mjs"
       - "scripts/epde-runtime.mjs"
+      - "scripts/epde-shadow-exit.mjs"
+      - "scripts/epde-shadow-exit.test.mjs"
       - "scripts/epde.test.mjs"
       - ".github/workflows/epde-risk-guard.yml"
 jobs:
@@ -30,4 +34,4 @@ jobs:
           node --check scripts/epde-btc-guard.mjs
           node --check scripts/epde-paper.mjs
           node --check scripts/epde-runtime.mjs
-          node --test scripts/epde.test.mjs
+          node --test scripts/epde.test.mjs scripts/epde-shadow-exit.test.mjs

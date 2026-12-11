@@ -94,10 +94,11 @@ import http from "node:http";
 import {decide,checksV2,V2_VERSION} from "./baie-v2-decision.mjs";
 import {createIntel} from "./baie-v2-intel.mjs";
 import {createEPDE,epdeStore,binancePublic,WATCH} from "./epde-runtime.mjs";
+import {createShadowExit} from "./epde-shadow-exit.mjs";
 import {EPDE_HTML} from "./epde-ui.mjs";
 import {createStream} from "./epde-stream.mjs";
 import {coalesce,openInterestSampler} from "./epde-sampling.mjs";
-let epde=null,epdeShort=null,epdeAI=null,epdeInitError=null,shortError=null,aiError=null;
+let epde=null,epdeShort=null,epdeAI=null,epdeSigma=null,epdeInitError=null,shortError=null,aiError=null,sigmaError=null;
 const epdeStreamMode=process.env.EPDE_STREAM!=="0";
 const intel=createIntel(SYMBOLS);const decisions={};
 const DIR=process.env.BAIE_PAPER_DIR||process.env.BEAST_PERSIST_DIR||"/data";
@@ -225,7 +226,13 @@ async function serve(){
      const read=coalesce(binancePublic());
      const stream=epdeStreamMode?createStream(WATCH,read):null;
      const oiSampler=stream?openInterestSampler(WATCH,read):null;
-     const epdeDB=await connect(), engine=createEPDE(epdeStore(epdeDB),{read,stream,oiSampler});
+     let sigma=null;
+     if(stream)try{
+       const sigmaDB=await connect();
+       sigma=createShadowExit(epdeStore(sigmaDB,false,false,true),{read});
+       await sigma.init();epdeSigma=sigma;
+     }catch(e){sigmaError=e.message;console.error('[EPDE SIGMA]',e.message);}
+     const epdeDB=await connect(), engine=createEPDE(epdeStore(epdeDB),{read,stream,oiSampler,shadow:sigma});
      try {await engine.init();}catch(e){epdeDB.close();throw e;}
      epde=engine;
      if(stream){
@@ -247,13 +254,14 @@ async function serve(){
    if(p==="/epde"){
      res.writeHead(200,{"content-type":"text/html; charset=utf-8","cache-control":"no-store","x-content-type-options":"nosniff"});res.end(EPDE_HTML);return;
    }
-   if(p==="/api/epde/compare"){json(res,200,{engines:[epde,epdeShort,epdeAI].map(e=>e?.status()??null),errors:[epdeInitError,shortError,aiError]});return;}
+   if(p==="/api/epde/compare"){json(res,200,{engines:[epde,epdeShort,epdeAI,epdeSigma].map(e=>e?.status()??null),errors:[epdeInitError,shortError,aiError,sigmaError]});return;}
    if(p==="/api/epde"||p==="/api/epde/trades"||p==="/api/epde/coverage"){
      if(!epde){json(res,503,{error:process.env.EPDE_ENABLED==="0"?"EPDE_DISABLED":epdeInitError||"EPDE_STORAGE_UNAVAILABLE"});return;}
      const onlyShort=u.searchParams.get("engine")==="short";
      const onlyAI=u.searchParams.get("engine")==="ai";
-     const selected=onlyAI?epdeAI:onlyShort?epdeShort:epde;
-     if(!selected){json(res,503,{error:onlyAI?(aiError||"EPDE_AI_DISABLED"):(shortError||"EPDE_SHORT_DISABLED")});return;}
+     const onlySigma=u.searchParams.get("engine")==="sigma";
+     const selected=onlySigma?epdeSigma:onlyAI?epdeAI:onlyShort?epdeShort:epde;
+     if(!selected){json(res,503,{error:onlyAI?(aiError||"EPDE_AI_DISABLED"):onlySigma?(sigmaError||"EPDE_SIGMA_UNAVAILABLE"):(shortError||"EPDE_SHORT_DISABLED")});return;}
      if(p==="/api/epde"){json(res,200,selected.status());return;}
      if(p==="/api/epde/coverage"){const coverage=await epde.coverage();json(res,200,{...coverage,requestedDays:30,mode:"OBSERVED_PUBLIC_DATA_ONLY"});return;}
      const page=Number(u.searchParams.get("page")||0);

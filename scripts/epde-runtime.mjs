@@ -42,8 +42,8 @@ function oiChange(rows,now) {
     t-n(b.timestamp)!==5*MIN||n(b.timestamp)-n(a.timestamp)!==5*MIN) return null;
   return (vs[2]-vs[1])/vs[1]-.5*(vs[1]-vs[0])/vs[0];
 }
-export function epdeStore(db,shortOnly=false,online=false) {
-  const stateTable=online?"baie_epde_ai_state":shortOnly?"baie_epde_short_state":"baie_epde_state", tradesTable=online?"baie_epde_ai_trades":shortOnly?"baie_epde_short_trades":"baie_epde_trades";
+export function epdeStore(db,shortOnly=false,online=false,shadow=false) {
+  const stateTable=shadow?"baie_epde_sigma_state":online?"baie_epde_ai_state":shortOnly?"baie_epde_short_state":"baie_epde_state", tradesTable=shadow?"baie_epde_sigma_trades":online?"baie_epde_ai_trades":shortOnly?"baie_epde_short_trades":"baie_epde_trades";
   const run=(sql,args=[])=>new Promise((ok,no)=>{db.run(sql,args,e=>e?no(e):ok());});
   const get=(sql,args=[])=>new Promise((ok,no)=>{db.get(sql,args,(e,r)=>e?no(e):ok(r));});
   const all=(sql,args=[])=>new Promise((ok,no)=>{db.all(sql,args,(e,r)=>e?no(e):ok(r));});
@@ -57,7 +57,7 @@ export function epdeStore(db,shortOnly=false,online=false) {
       await run(`CREATE TABLE IF NOT EXISTS ${stateTable} (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL)`);
       await run(`CREATE TABLE IF NOT EXISTS ${tradesTable} (trade_id TEXT PRIMARY KEY, closed_at INTEGER NOT NULL, pending INTEGER NOT NULL, payload TEXT NOT NULL)`);
       await run(`CREATE INDEX IF NOT EXISTS ${tradesTable}_recent ON ${tradesTable}(closed_at DESC)`);
-      if(!shortOnly)await run('CREATE TABLE IF NOT EXISTS baie_epde_observed (bucket INTEGER PRIMARY KEY, payload BLOB NOT NULL)');
+      if(!shortOnly&&!shadow)await run('CREATE TABLE IF NOT EXISTS baie_epde_observed (bucket INTEGER PRIMARY KEY, payload BLOB NOT NULL)');
       const initial=newLedger(now);
       await run(`INSERT OR IGNORE INTO ${stateTable} (id,payload) VALUES(1,?)`,[JSON.stringify(initial)]);
       const s=JSON.parse((await get(`SELECT payload FROM ${stateTable} WHERE id=1`)).payload);
@@ -81,7 +81,7 @@ export function epdeStore(db,shortOnly=false,online=false) {
       if(bucket%60===0)await run('DELETE FROM baie_epde_observed WHERE bucket < ?',[bucket-46_080]);
     },
     async coverage(){
-      if(shortOnly)return null;
+      if(shortOnly||shadow)return null;
       return get('SELECT COUNT(*) AS minutes, MIN(bucket)*60000 AS firstAt, MAX(bucket)*60000 AS lastAt FROM baie_epde_observed');
     },
     async learningHistory(){return (await all(`SELECT payload FROM ${tradesTable} WHERE pending=0 ORDER BY closed_at DESC LIMIT 1000`)).map(x=>JSON.parse(x.payload));},
@@ -95,7 +95,7 @@ export function observedRow(symbol,quote,features,observedAt){
    Number.isFinite(v)&&Math.abs(v)<1e9?Number(v.toPrecision(9)):v]));
  return {source:'BINANCE_PUBLIC_EPDE_V2',symbol,at:observedAt,features:compact(features),quote:compact(quote)};
 }
-export function createEPDE(store,{read=binancePublic(),clock=Date.now,watch=WATCH,stream=null,oiSampler=null,shortOnly=false,online=false}={}) {
+export function createEPDE(store,{read=binancePublic(),clock=Date.now,watch=WATCH,stream=null,oiSampler=null,shortOnly=false,online=false,shadow=null}={}) {
   let state=null,error=null,lastSuccess=null,lastCheck=null,working=false,pending=0;
   const btcV2Enabled=process.env.EPDE_BTC_GUARD_V2==='1'&&!shortOnly&&!online&&!!stream;
   const frames=new Map(), decisions={}, quotes={}, model=new PressureModel(), btcGuard=createBtcReversalGuard({version:btcV2Enabled?2:1});
@@ -167,7 +167,7 @@ export function createEPDE(store,{read=binancePublic(),clock=Date.now,watch=WATC
       const entryAllowed=enabled&&!!f.BTCUSDT&&!!f.ETHUSDT&&waiting.length===0;
       let next=state;
       const brain=online?structuredClone(state.brain??newBrain()):null;let brainChanged=false;
-      const changed=[];
+      const changed=[],shadowOpened=[];
       for(const t of waiting) {
         const rows=await funding(t.symbol,t.fundingCursor??t.openedAt,t.closedAt).catch(()=>null);
         const funded=settlement(t,rows,t.closedAt);
@@ -232,6 +232,8 @@ export function createEPDE(store,{read=binancePublic(),clock=Date.now,watch=WATC
         const mayEnter=entryAllowed&&!changed.some(x=>x.fundingPending)&&(!shortOnly||signal.side<0);
         const result=stepLedger(next,symbol,q,p||mayEnter?signal:null,clock(),SETTINGS);
         next=result.state;
+        if(!p&&result.reason==='PAPER_OPEN'&&next.positions[symbol]&&!shortOnly&&!online)
+          shadowOpened.push(next.positions[symbol]);
         if(result.closed)changed.push(result.closed);
         if(!next.positions[symbol])btcGuard.reset(symbol);
         decisions[symbol]={phase:signal.phase,direction:signal.side>0?'LONG':signal.side<0?'SHORT':null,
@@ -249,6 +251,10 @@ export function createEPDE(store,{read=binancePublic(),clock=Date.now,watch=WATC
       }
       if(brainChanged)next={...next,brain};
       if(next!==state) {await store.save(next,changed);state=next;if(changed.some(t=>!t.fundingPending))await refreshLearning();}
+      if(shadow&&!shortOnly&&!online){
+        try{await shadow.tick({now:clock(),entries:shadowOpened,baseClosed:changed,quotes:fresh,stream});}
+        catch(e){console.error('[EPDE SIGMA SHADOW]',e.message);}
+      }
       if(captured.length&&store.observe){
         try{await store.observe(bucket,captured);lastRecorded=bucket;}
         catch(e){console.error('[EPDE] Research snapshot not stored:',e.message);}

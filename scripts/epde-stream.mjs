@@ -34,10 +34,11 @@ export class DepthBook {
   }
 }
 export class FlowBuckets {
-  constructor(since){this.since=since;this.id=-1;this.buckets=new Map();this.last=null;}
+  constructor(since){this.since=since;this.id=-1;this.buckets=new Map();this.last=null;this.totalQty=0;this.totalNotional=0;}
   add(d,now){
     if(!Number.isSafeInteger(d.a)||d.a<=this.id||!finite(+d.p,+d.q,d.T)||!['boolean'].includes(typeof d.m)||+d.p<=0||+d.q<=0||now-d.T>2*M||d.T>now+2*S)return;
     this.id=d.a;
+    this.totalQty+=+d.q;this.totalNotional+=+d.p*+d.q;
     const k=Math.floor(d.T/S),notional=+d.p*+d.q,r=this.buckets.get(k)??{q:0,net:0,first:+d.p,last:+d.p};
     this.buckets.set(k,{...r,q:r.q+notional,net:r.net+(d.m?-1:1)*notional,last:+d.p});
     this.last={at:d.T,price:+d.p};
@@ -51,7 +52,8 @@ export class FlowBuckets {
     if(!prev.length||!cur.length)return null;
     const delta=sum(cur.map(x=>x.net)),previousDelta=sum(prev.map(x=>x.net));
     return {imbalance:delta/sum(cur.map(x=>x.q)),previous:previousDelta/sum(prev.map(x=>x.q)),
-      delta,previousDelta,price:this.last.price,ret:this.last.price/cur[0].first-1};
+      delta,previousDelta,price:this.last.price,ret:this.last.price/cur[0].first-1,
+      totals:{since:this.since,qty:this.totalQty,notional:this.totalNotional,at:this.last.at}};
   }
 }
 export function createStream(symbols,read,{WS=WebSocket,clock=Date.now}={}){
