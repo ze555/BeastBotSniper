@@ -84,3 +84,57 @@ test('BTC guard raises threshold with volatility, resets after stale gap, and ne
   assert.equal(g.observe('LINKUSDT',1,t,null,600,t+35_000).confirmed,false);
   assert.equal(g.observe('LINKUSDT',1,t,strong,600,t+40_000).confirmed,false);
 });
+
+test('V2 BTC guard requires adaptive 20bps move, 12% taker pressure and two alt confirmations',async()=>{
+  const {createBtcReversalGuard}=await import('./epde-btc-guard.mjs');
+  const g=createBtcReversalGuard({version:2});
+  const btc={ret:-.0022,imbalance:-.16,price:100000};
+  const alt={price:100,atr:.5,ret:-.002,spot:-.15,futures:-.14};
+  const obs=(ts,b=btc,a=alt)=>g.observe('ETHUSDT',1,t,b,100,ts,a);
+  assert.equal(obs(t,{...btc,ret:-.0016}).reason,'BTC_WARNING_ONLY');
+  assert.equal(obs(t,{...btc,imbalance:-.09}).reason,'BTC_WARNING_ONLY');
+  assert.equal(obs(t,btc,{...alt,spot:.15,futures:.14}).reason,'ALT_NOT_CONFIRMED');
+  assert.equal(obs(t).confirmed,false);
+  assert.equal(obs(t+5_000).confirmed,false);
+  assert.equal(obs(t+10_000).confirmed,false);
+  const c=obs(t+15_000);
+  assert.equal(c.confirmed,true);
+  assert.equal(c.threshold,.002);
+  assert.equal(c.altConfirmation.count,3);
+  assert.equal(obs(t+20_000,btc,{...alt,spot:.1,futures:.1}).confirmed,false);
+  assert.equal(obs(t+25_000).confirmed,false);
+  assert.equal(g.observe('AVAXUSDT',1,t,btc,500,t,alt).reason,'BTC_WARNING_ONLY');
+});
+test('V2 BTC guard validates short direction, missing flow and stale confirmation cadence',async()=>{
+  const {createBtcReversalGuard}=await import('./epde-btc-guard.mjs');
+  const g=createBtcReversalGuard({version:2});
+  const up={ret:.0025,imbalance:.15,price:100000};
+  const alt={price:100,atr:.5,ret:.002,spot:.15,futures:.13};
+  const f=ms=>g.observe('LINKUSDT',-1,t,up,100,t+ms,alt);
+  assert.equal(f(0).confirmed,false);
+  assert.equal(f(5_000).confirmed,false);
+  assert.equal(f(30_000).confirmed,false);
+  assert.equal(f(35_000).confirmed,false);
+  assert.equal(f(45_000).confirmed,false);
+  assert.equal(f(50_000).confirmed,true);
+  assert.equal(g.observe('DOGEUSDT',-1,t,up,100,t,null).reason,'ALT_DATA_UNAVAILABLE');
+  assert.equal(g.observe('DOGEUSDT',1,t,up,100,t,alt).reason,'BTC_NO_ALERT');
+});
+test('V2 paper profit lock activates at net 0.5R and existing stop remains for legacy',()=>{
+  const fees={fee:.0001,slip:0};
+  const entry=stepLedger(newLedger(t),'ETHUSDT',market,signal,t,fees);
+  const p=entry.state.positions.ETHUSDT;
+  assert.ok(p);
+  const bid=p.entry+.6*p.risk;
+  const q={...market,bid,ask:bid+.01,at:t+5000};
+  const enabled=stepLedger(entry.state,'ETHUSDT',q,{protectProfit:true},t+5000,fees);
+  const old=stepLedger(entry.state,'ETHUSDT',q,null,t+5000,fees);
+  assert.ok(enabled.state.positions.ETHUSDT.stop>p.stop);
+  assert.ok(enabled.state.positions.ETHUSDT.peakNetR>=.5);
+  assert.equal(old.state.positions.ETHUSDT.stop,p.stop);
+  const locked=enabled.state.positions.ETHUSDT.stop;
+  const retreat={...q,bid:locked-.02,ask:locked-.01,at:t+10_000};
+  const closed=stepLedger(enabled.state,'ETHUSDT',retreat,{protectProfit:true},t+10_000,fees);
+  assert.equal(closed.closed.reason,'TRAIL_STOP');
+  assert.ok(closed.closed.pnl>0);
+});
