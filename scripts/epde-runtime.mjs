@@ -1,6 +1,6 @@
 import {candleFrame, choosePressure, newLedger, stepLedger, validQuote, settlement} from './epde-paper.mjs';
 import {deflateRawSync} from 'node:zlib';
-import {PressureModel} from './epde-pressure.mjs';
+import {PressureModel,positionLifecycle} from './epde-pressure.mjs';
 const F='https://fapi.binance.com', S='https://data-api.binance.vision';
 export const WATCH=['BTCUSDT','ETHUSDT','SOLUSDT','XRPUSDT','BNBUSDT','DOGEUSDT','ADAUSDT','LINKUSDT','AVAXUSDT','LTCUSDT'];
 const MIN=60_000, SETTINGS={fee:.0005,slip:.0002};
@@ -200,6 +200,7 @@ export function createEPDE(store,{read=binancePublic(),clock=Date.now,watch=WATC
         }
         const signal=stream?{...model.examine(symbol,liveFeatures),barAt,flow:ls&&lf?{spot:ls.imbalance,futures:lf.imbalance}:null}:
           {...choosePressure(features),barAt,flow:c?{spot:c.s.flow,futures:c.f.flow}:null};
+        if(p&&stream)signal.lifecycle=positionLifecycle(p.side,liveFeatures);
         if(p && validQuote(q,clock())) {
           const px=(p.side>0?q.bid:q.ask)*(1-p.side*SETTINGS.slip);
           // Funding does not gate protective exits. If settlement cannot be read,
@@ -215,7 +216,7 @@ export function createEPDE(store,{read=binancePublic(),clock=Date.now,watch=WATC
         if(result.closed)changed.push(result.closed);
         decisions[symbol]={phase:signal.phase,direction:signal.side>0?'LONG':signal.side<0?'SHORT':null,
           score:signal.score,signalReason:signal.reason,action:!p&&shortOnly&&signal.side>0?'SHORT_ONLY_ACCOUNT':!p&&!mayEnter&&signal.side?'WAIT_FOR_DATA_OR_FUNDING':result.reason,
-          barAt:barAt??null,longScore:signal.longScore??null,shortScore:signal.shortScore??null,kind:signal.kind??null,samples:signal.samples??null,
+          lifecycle:signal.lifecycle??null,barAt:barAt??null,longScore:signal.longScore??null,shortScore:signal.shortScore??null,kind:signal.kind??null,samples:signal.samples??null,
           spot:ls?.imbalance??c?.s?.flow??null,futures:lf?.imbalance??c?.f?.flow??null,oiAcceleration:oi?.accel??c?.oi??null,
           rvol:c?.f.rvol??null,book:q?.book??null};
       }
@@ -240,7 +241,7 @@ export function createEPDE(store,{read=binancePublic(),clock=Date.now,watch=WATC
   function status(){
     const now=clock();
     const lifecycles=Object.fromEntries(Object.entries(state?.positions??{}).map(([symbol,p])=>{
-      const flow=decisions[symbol];return [symbol,!Number.isFinite(flow?.spot)||!Number.isFinite(flow?.futures)?'DATA_UNAVAILABLE':p.side*flow.spot<0&&p.side*flow.futures<0?'EXHAUSTION':'EXTENDING'];
+      const flow=decisions[symbol];return [symbol,flow?.lifecycle??(!Number.isFinite(flow?.spot)||!Number.isFinite(flow?.futures)?'DATA_UNAVAILABLE':p.side*flow.spot<0&&p.side*flow.futures<0?'EXHAUSTION':'EXTENDING')];
     }));
     return {engine:shortOnly?'EPDE_SHORT':'EPDE',version:stream?2:1,feed:stream?'STREAM_AND_REST':'REST',streams:stream?.status()??null,mode:'PAPER_ONLY',venue:'BINANCE_USDM_AND_SPOT_PUBLIC',
       phase:!state?'STORAGE_UNAVAILABLE':error||!lastSuccess||now-lastSuccess>90_000?'WAITING':'SCANNING',

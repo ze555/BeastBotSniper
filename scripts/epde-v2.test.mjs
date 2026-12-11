@@ -88,3 +88,12 @@ test('OI tolerates provider snapshot lag but not a stale or non-monotonic sequen
  assert.ok(oiImpulse([{t:now-110_000,v:100},{t:now-60_000,v:101},{t:now-10_000,v:104}],now).accel>0);
  assert.equal(oiImpulse([{t:now-110_000,v:100},{t:now-10_000,v:101},{t:now-10_000,v:104}],now),null);
 });
+test('an open position distinguishes absorption from flow reversal and missing data',async()=>{
+ const {positionLifecycle}=await import('./epde-pressure.mjs');
+ const f={spot:.2,futures:.3,price:100,atr:.5,ret:.0001,oi:-.001};
+ assert.equal(positionLifecycle(1,f),'EXHAUSTION');
+ assert.equal(positionLifecycle(1,{...f,ret:.003,oi:.002}),'EXTENDING');
+ assert.equal(positionLifecycle(1,{...f,spot:-.2,futures:-.3}),'EXHAUSTION');
+ assert.equal(positionLifecycle(-1,{...f,spot:-.2,futures:-.3}),'EXHAUSTION');
+ assert.equal(positionLifecycle(1,{...f,spot:null}),'DATA_UNAVAILABLE');
+});

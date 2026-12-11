@@ -1,5 +1,5 @@
 import {stepLedger,newLedger,validQuote} from './epde-paper.mjs';
-import {PressureModel} from './epde-pressure.mjs';
+import {PressureModel,positionLifecycle} from './epde-pressure.mjs';
 const DAY=86_400_000;
 const round=n=>Math.round(n*100)/100;
 export function replayObserved(rows,{days=30}={}){
@@ -19,8 +19,10 @@ export function replayObserved(rows,{days=30}={}){
    if(!validQuote(x.quote,x.at))continue;
    const verdict=model.examine(x.symbol,x.features);
    const q={...x.quote,barAt:x.at,settlements:x.settlements};
-   const a=stepLedger(full,x.symbol,q,verdict,x.at,{fee:.0005,slip:.0002});full=a.state;if(a.closed)out.push(a.closed);
-   const b=stepLedger(short,x.symbol,q,verdict.side>0&&!short.positions[x.symbol]?null:verdict,x.at,{fee:.0005,slip:.0002});short=b.state;if(b.closed)shorts.push(b.closed);
+   const fSig=full.positions[x.symbol]?{...verdict,lifecycle:positionLifecycle(full.positions[x.symbol].side,x.features)}:verdict;
+   const sSig=short.positions[x.symbol]?{...verdict,lifecycle:positionLifecycle(short.positions[x.symbol].side,x.features)}:verdict.side>0?null:verdict;
+   const a=stepLedger(full,x.symbol,q,fSig,x.at,{fee:.0005,slip:.0002});full=a.state;if(a.closed)out.push(a.closed);
+   const b=stepLedger(short,x.symbol,q,sSig,x.at,{fee:.0005,slip:.0002});short=b.state;if(b.closed)shorts.push(b.closed);
  }
  const summarize=(xs,l)=>{
    let peak=1000,cash=1000,dd=0;

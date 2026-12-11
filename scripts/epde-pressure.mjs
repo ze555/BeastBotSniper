@@ -63,3 +63,11 @@ export class PressureModel{
      riskScale:squeeze?.65:1};
  }
 }
+
+export function positionLifecycle(side,f){
+ if(!f||!finite(f.ret,f.price,f.atr,f.spot,f.futures,f.oi)||f.atr<=0)return 'DATA_UNAVAILABLE';
+ const impact=side*f.ret*f.price/f.atr;
+ const absorption=side*f.spot>.10&&side*f.futures>.12&&impact<.12;
+ const fading=side*f.spot<-.07&&side*f.futures<-.09 || f.oi<0&&impact<-.10;
+ return absorption||fading?'EXHAUSTION':'EXTENDING';
+}

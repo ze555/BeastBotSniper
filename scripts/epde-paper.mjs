@@ -89,9 +89,9 @@ export function stepLedger(original,symbol,q,signal,now,{fee,slip}) {
     const reason=protectCrossed?(p.stop===p.initialStop?'STOP':'TRAIL_STOP'):
       now-p.openedAt>=4*60*MIN?'TIME_LIMIT':
       opposing||(weak&&signal?.barAt>p.openedAt&&r>=.35)?'FLOW_REVERSAL':null;
-    if(!reason&&(r>=.85||signal?.kind&&signal?.phase!=='DATA_UNAVAILABLE'&&r>.45&&weak)) {
+    if(!reason&&(r>=.85||r>.45&&(weak||signal?.lifecycle==='EXHAUSTION'))) {
       const base=p.entry+p.side*(p.entry*2*fee+Math.max(0,next.fundingPaid??0)/p.qty);
-      const trail=px-p.side*.75*p.risk;
+      const trail=px-p.side*(signal?.lifecycle==='EXHAUSTION'?.5:.75)*p.risk;
       next.stop=p.side>0?Math.max(p.stop,base,trail):Math.min(p.stop,base,trail);
     }
     if(!reason) {
