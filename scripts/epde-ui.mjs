@@ -1,0 +1,39 @@
+export const EPDE_HTML=String.raw`<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>BeastBot EPDE | ورقي</title>
+<style>
+:root{color-scheme:dark}body{font:16px system-ui,sans-serif;background:#091321;color:#ebf2ff;max-width:1150px;margin:auto;padding:22px}a{color:#91cbff}h1{margin-bottom:4px}.sub{color:#a6b9ce}section{background:#132238;border:1px solid #244260;border-radius:12px;margin:16px 0;padding:14px}dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:14px}dt,th{color:#a6b9ce}dd{margin:5px 0;font-size:19px}.scroll{overflow:auto}table{width:100%;border-collapse:collapse;white-space:nowrap}td,th{text-align:right;padding:8px;border-bottom:1px solid #29425c}bdi{font-variant-numeric:tabular-nums}button{padding:6px 12px;margin:6px}
+</style><header><a href="/">← محافظ BAIE</a><h1>EPDE | كشف الضغط المبكر</h1><p class="sub">تداول ورقي ببيانات Binance العامة، بدون أوامر حقيقية. درجة الإشارة ليست احتمال ربح.</p><p id="health" aria-live="polite">جاري التحميل…</p></header>
+<section><h2>المحفظة المستقلة</h2><dl id="stats"></dl><p class="sub">رصيد البداية 1,000 USDT. إعداد المحاكاة: رافعة 10x، حتى 10 صفقات، ورسوم/انزلاق تقديريان. لا يشمل التنفيذ المحاكى ملء الأوامر أو تصفية المنصة الفعلية.</p></section>
+<section><h2>قرارات المسح</h2><div class="scroll"><table><thead><tr><th>العملة</th><th>المرحلة</th><th>الاتجاه</th><th>الدرجة</th><th>القرار</th><th>تدفق Spot</th><th>تدفق Futures</th><th>تسارع OI</th><th>الحجم النسبي</th></tr></thead><tbody id="signals"></tbody></table></div></section>
+<section><h2>الصفقات المفتوحة</h2><div class="scroll"><table><thead><tr><th>العملة</th><th>الاتجاه</th><th>الدخول</th><th>الوقف</th><th>الهامش</th><th>الوقت</th></tr></thead><tbody id="positions"></tbody></table></div></section>
+<section><h2>سجل الصفقات المغلقة</h2><div class="scroll"><table><thead><tr><th>العملة</th><th>الاتجاه</th><th>الدخول</th><th>الخروج</th><th>الصافي</th><th>الرسوم</th><th>التمويل</th><th>السبب</th><th>الوقت</th></tr></thead><tbody id="closed"></tbody></table></div><button id="prev">السابق</button><span id="page"></span><button id="next">التالي</button></section>
+<script>
+const $=k=>document.getElementById(k);
+const fmt=(v,d=2)=>Number.isFinite(v)?v.toLocaleString('en-US',{maximumFractionDigits:d}):'—';
+const pct=v=>Number.isFinite(v)?fmt(v*100)+'%':'—';
+const time=v=>Number.isFinite(v)?new Date(v).toLocaleString('ar-LY',{timeZone:'Africa/Tripoli'}):'—';
+const phase={WATCH:'مراقبة',FORMING:'تشكّل',PRESSURE:'ضغط',TRIGGERED:'إشارة دخول',DATA_UNAVAILABLE:'بيانات غير مكتملة'};
+const reasons={NO_RECENT_COMPRESSION:'لا انضغاط قريب',OI_NOT_EXPANDING:'تسارع OI غير كافٍ',SPOT_FUTURES_NOT_ALIGNED:'اختلاف تدفق السبوت والعقود',PRICE_NOT_TRIGGERED:'السعر لم يكسر المستوى',REGIME_OR_FUNDING_CONFLICT:'تعارض السوق أو التمويل',WEAK_PARTICIPATION:'مشاركة ضعيفة',PAPER_OPEN:'فتح ورقي',STALE_OR_ALREADY_REVIEWED:'إشارة سبق تقييمها',WIDE_SPREAD:'فرق سعر مرتفع',CHASE_RISK:'السعر تجاوز منطقة الدخول',COST_OR_VOLATILITY:'التكلفة أو التذبذب خارج الحدود',CAPITAL_OR_DEPTH_LIMIT:'الهامش أو السيولة لا يكفيان',POSITION_LIMIT:'حد الصفقات',WAIT_FOR_DATA_OR_FUNDING:'انتظار البيانات أو التمويل',QUOTE_UNAVAILABLE:'تسعير غير متاح',MISSING_OR_STALE_INPUT:'بيانات ناقصة أو قديمة',MANAGING:'متابعة الصفقة',WAITING:'انتظار',STOP:'وقف الخسارة',TRAIL_STOP:'وقف متحرك',FLOW_REVERSAL:'انعكاس التدفق',TIME_LIMIT:'انتهت مدة الصفقة'};
+function grid(id,rows,width){
+ const body=$(id);body.replaceChildren();
+ if(!rows.length){const td=body.insertRow().insertCell();td.colSpan=width;td.textContent='لا توجد سجلات بعد';}
+ for(const row of rows){const tr=body.insertRow();for(const v of row){const td=tr.insertCell(), b=document.createElement('bdi');b.textContent=v??'—';td.append(b);}}
+}
+let page=0,busy=false;
+async function refresh(){
+ if(busy)return;busy=true;
+ try{
+ const a=await fetch('/api/epde',{cache:'no-store'}),d=await a.json();if(!a.ok)throw Error(d.error||'HTTP '+a.status);
+ $('health').textContent=(d.phase==='SCANNING'?'المسح شغّال':'بانتظار بيانات كافية')+' | آخر بيانات مكتملة: '+time(d.lastSuccess)+(d.error?' | '+d.error:'')+(d.fundingPending?' | الإغلاقات والأرقام مؤقتة لحين تسوية التمويل':'');
+ $('stats').replaceChildren();
+ for(const [title,v] of [['الرصيد المحقق',fmt(d.realizedBalance)],['صافي المحقق',fmt(d.netPnl)],['القيمة التقديرية قبل أي تمويل غير مسوّى',fmt(d.equityBeforeUnsettledFunding)],['مفتوحة / مغلقة',d.positions.length+' / '+d.closed],['ربحية/خسارة إجمالية (PF)',fmt(d.profitFactor)],['أكبر هبوط تقديري',fmt(d.approximateMaxDrawdown)],['تسعير حديث',d.freshQuotes.length+' / '+d.watch.length]]){
+  const el=document.createElement('div'),dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=title;dd.textContent=v;el.append(dt,dd);$('stats').append(el);}
+ grid('signals',d.watch.map(s=>{const x=d.decisions[s]||{};return [s,phase[x.phase]||x.phase,x.direction,x.score,reasons[x.action]||x.action,pct(x.spot),pct(x.futures),pct(x.oiAcceleration),fmt(x.rvol)];}),9);
+ grid('positions',d.positions.map(p=>[p.symbol,p.side>0?'LONG':'SHORT',fmt(p.entry,8),fmt(p.stop,8),fmt(p.margin),time(p.openedAt)]),6);
+ const cur=page,r=await fetch('/api/epde/trades?page='+cur,{cache:'no-store'});if(!r.ok)throw Error('تعذر تحميل سجل الصفقات');
+ const h=await r.json();
+ if(cur===page){grid('closed',h.trades.map(p=>[p.symbol,p.side>0?'LONG':'SHORT',fmt(p.entry,8),fmt(p.exit,8),fmt(p.pnl)+(p.fundingPending?' (مؤقت)':''),fmt(p.fees),fmt(p.funding),reasons[p.reason]||p.reason,time(p.closedAt)]),9);
+ $('page').textContent=(page+1)+' / '+Math.max(1,Math.ceil(h.total/25));$('prev').disabled=page<=0;$('next').disabled=(page+1)*25>=h.total;}
+ }catch(e){$('health').textContent='تعذر التحديث · '+e.message;}finally{busy=false;}
+}
+$('prev').onclick=()=>{if(!busy&&page>0){page--;void refresh();}};$('next').onclick=()=>{if(!busy){page++;void refresh();}};void refresh();setInterval(refresh,12000);
+</script></html>`;

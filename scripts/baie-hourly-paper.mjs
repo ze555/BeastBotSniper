@@ -93,6 +93,9 @@ import path from "node:path";
 import http from "node:http";
 import {decide,checksV2,V2_VERSION} from "./baie-v2-decision.mjs";
 import {createIntel} from "./baie-v2-intel.mjs";
+import {createEPDE,epdeStore} from "./epde-runtime.mjs";
+import {EPDE_HTML} from "./epde-ui.mjs";
+let epde=null,epdeInitError=null;
 const intel=createIntel(SYMBOLS);const decisions={};
 const DIR=process.env.BAIE_PAPER_DIR||process.env.BEAST_PERSIST_DIR||"/data";
 const FILE=path.join(DIR,"baie-hourly-paper-v1.json");
@@ -212,10 +215,29 @@ function dashboardPayload(now=Date.now()){
 function json(res,code,data){res.writeHead(code,{"content-type":"application/json; charset=utf-8","cache-control":"no-store"});res.end(JSON.stringify(data));}
 async function serve(){
  try{await load();}catch(e){state=null;error=String(e);console.error("[BAIE PAPER]",error);}
+ if(state&&dbInfo&&process.env.EPDE_ENABLED!=="0"){
+   try {
+     const sqlite3=(await import("sqlite3")).default;
+     const epdeDB=await new Promise((resolve,reject)=>{const x=new sqlite3.Database(path.resolve(DIR,dbInfo.file),sqlite3.OPEN_READWRITE,e=>e?reject(e):resolve(x));});
+     const engine=createEPDE(epdeStore(epdeDB));
+     try {await engine.init();}catch(e){epdeDB.close();throw e;}
+     epde=engine;
+   }catch(e){epdeInitError=e.message;console.error("[EPDE] Initialization failed:",e.message);}
+ }
  const server=http.createServer(async(req,res)=>{
   try{
    const u=new URL(req.url||"/","http://localhost"),p=u.pathname;
    if(req.method!=="GET"){json(res,405,{error:"METHOD_NOT_ALLOWED"});return;}
+   if(p==="/epde"){
+     res.writeHead(200,{"content-type":"text/html; charset=utf-8","cache-control":"no-store","x-content-type-options":"nosniff"});res.end(EPDE_HTML);return;
+   }
+   if(p==="/api/epde"||p==="/api/epde/trades"){
+     if(!epde){json(res,503,{error:process.env.EPDE_ENABLED==="0"?"EPDE_DISABLED":epdeInitError||"EPDE_STORAGE_UNAVAILABLE"});return;}
+     if(p==="/api/epde"){json(res,200,epde.status());return;}
+     const page=Number(u.searchParams.get("page")||0);
+     if(!Number.isInteger(page)||page<0||page>100000){json(res,400,{error:"INVALID_PAGE"});return;}
+     json(res,200,{page,total:epde.status().closed,trades:await epde.recent(page)});return;
+   }
    if(p==="/api/status"||p==="/health"||p==="/api/health"){json(res,200,statusPayload());return;}
    if(p==="/api/dashboard"){json(res,200,dashboardPayload());return;}
    if(p==="/api/intelligence"){json(res,200,{version:V2_VERSION,feed:intel.status(Date.now()),decisions});return;}
@@ -229,10 +251,10 @@ async function serve(){
    }
    if(p.startsWith("/api/")){json(res,404,{error:"NOT_FOUND"});return;}
    if(p==="/favicon.ico"){res.writeHead(204);res.end();return;}
-   res.writeHead(200,{"content-type":"text/html; charset=utf-8","cache-control":"no-store","x-content-type-options":"nosniff"});res.end(DASHBOARD_HTML);
+   res.writeHead(200,{"content-type":"text/html; charset=utf-8","cache-control":"no-store","x-content-type-options":"nosniff"});res.end(DASHBOARD_HTML.replace("</header>","<p><a style=\"color:#9fd1ff\" href=\"/epde\">EPDE · محفظة ورقية مستقلة</a></p></header>"));
   }catch(e){console.error("[BAIE UI]",String(e));if(!res.headersSent)json(res,500,{error:"REQUEST_FAILED"});else res.end();}
  });
- server.listen(Number(process.env.PORT||8080),"0.0.0.0");if(state){intel.start();void intel.refreshFrames();void intel.refreshBooks();setInterval(()=>void intel.refreshFrames(),10000);setInterval(()=>void intel.refreshBooks(),8000);}void tick();setInterval(()=>void tick(),15000);
+ server.listen(Number(process.env.PORT||8080),"0.0.0.0");if(state){intel.start();void intel.refreshFrames();void intel.refreshBooks();setInterval(()=>void intel.refreshFrames(),10000);setInterval(()=>void intel.refreshBooks(),8000);}void tick();setInterval(()=>void tick(),15000);if(epde){void epde.tick();setInterval(()=>void epde.tick(),10000);}
 }
 if(process.argv.includes("--test")){
  console.log(checks());console.log(checksV2());
