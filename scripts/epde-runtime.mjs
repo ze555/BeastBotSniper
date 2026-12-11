@@ -1,3 +1,4 @@
+import {newBrain,observeBrain,brainDecision,brainSummary} from './epde-online.mjs';
 import {marketContext,learnDecision} from './epde-learning.mjs';
 import {candleFrame, choosePressure, newLedger, stepLedger, validQuote, settlement} from './epde-paper.mjs';
 import {deflateRawSync} from 'node:zlib';
@@ -40,8 +41,8 @@ function oiChange(rows,now) {
     t-n(b.timestamp)!==5*MIN||n(b.timestamp)-n(a.timestamp)!==5*MIN) return null;
   return (vs[2]-vs[1])/vs[1]-.5*(vs[1]-vs[0])/vs[0];
 }
-export function epdeStore(db,shortOnly=false) {
-  const stateTable=shortOnly?"baie_epde_short_state":"baie_epde_state", tradesTable=shortOnly?"baie_epde_short_trades":"baie_epde_trades";
+export function epdeStore(db,shortOnly=false,online=false) {
+  const stateTable=online?"baie_epde_ai_state":shortOnly?"baie_epde_short_state":"baie_epde_state", tradesTable=online?"baie_epde_ai_trades":shortOnly?"baie_epde_short_trades":"baie_epde_trades";
   const run=(sql,args=[])=>new Promise((ok,no)=>{db.run(sql,args,e=>e?no(e):ok());});
   const get=(sql,args=[])=>new Promise((ok,no)=>{db.get(sql,args,(e,r)=>e?no(e):ok(r));});
   const all=(sql,args=[])=>new Promise((ok,no)=>{db.all(sql,args,(e,r)=>e?no(e):ok(r));});
@@ -93,10 +94,10 @@ export function observedRow(symbol,quote,features,observedAt){
    Number.isFinite(v)&&Math.abs(v)<1e9?Number(v.toPrecision(9)):v]));
  return {source:'BINANCE_PUBLIC_EPDE_V2',symbol,at:observedAt,features:compact(features),quote:compact(quote)};
 }
-export function createEPDE(store,{read=binancePublic(),clock=Date.now,watch=WATCH,stream=null,oiSampler=null,shortOnly=false}={}) {
+export function createEPDE(store,{read=binancePublic(),clock=Date.now,watch=WATCH,stream=null,oiSampler=null,shortOnly=false,online=false}={}) {
   let state=null,error=null,lastSuccess=null,lastCheck=null,working=false,pending=0;
   const frames=new Map(), decisions={}, quotes={}, model=new PressureModel();
-  let learningHistory=[];const adaptive=!!stream&&!shortOnly&&process.env.EPDE_LEARNING!=='0';
+  let learningHistory=[];const adaptive=!!stream&&!shortOnly&&!online&&process.env.EPDE_LEARNING!=='0';
   async function refreshLearning(){if(adaptive&&store.learningHistory)try{learningHistory=await store.learningHistory();}catch(e){learningHistory=[];console.error('[EPDE learning]',e.message);}}
   let active=new Set(), universeAt=0, lastRecorded=-1;
   async function universe(now){
@@ -163,6 +164,7 @@ export function createEPDE(store,{read=binancePublic(),clock=Date.now,watch=WATC
       Object.assign(quotes,fresh);
       const entryAllowed=enabled&&!!f.BTCUSDT&&!!f.ETHUSDT&&waiting.length===0;
       let next=state;
+      const brain=online?structuredClone(state.brain??newBrain()):null;let brainChanged=false;
       const changed=[];
       for(const t of waiting) {
         const rows=await funding(t.symbol,t.fundingCursor??t.openedAt,t.closedAt).catch(()=>null);
@@ -198,18 +200,19 @@ export function createEPDE(store,{read=binancePublic(),clock=Date.now,watch=WATC
           buyLiq:live.buyLiq,sellLiq:live.sellLiq
         }:null;
         if(features||liveFeatures)completeFrames++;
-        if(stream&&!shortOnly&&liveFeatures&&bucket!==lastRecorded){
+        if(stream&&!shortOnly&&!online&&liveFeatures&&bucket!==lastRecorded){
           const row=observedRow(symbol,live.quote,liveFeatures,clock());
           if(row)captured.push(row);
         }
-        const signal=stream?{...model.examine(symbol,liveFeatures),barAt,flow:ls&&lf?{spot:ls.imbalance,futures:lf.imbalance}:null}:
+        if(brain&&liveFeatures&&q&&enabled)brainChanged=observeBrain(brain,symbol,liveFeatures,q,clock())||brainChanged;
+        const signal=online?brainDecision(brain,liveFeatures,q,barAt,p):stream?{...model.examine(symbol,liveFeatures),barAt,flow:ls&&lf?{spot:ls.imbalance,futures:lf.imbalance}:null}:
           {...choosePressure(features),barAt,flow:c?{spot:c.s.flow,futures:c.f.flow}:null};
         if(p&&stream)signal.lifecycle=positionLifecycle(p.side,liveFeatures);
         if(p && validQuote(q,clock())) {
           const px=(p.side>0?q.bid:q.ask)*(1-p.side*SETTINGS.slip);
           // Funding does not gate protective exits. If settlement cannot be read,
           // mark the close provisional and reconcile later, without inventing a rate.
-          if(p.side*(px-p.stop)<=0||clock()-p.openedAt>=4*60*MIN||signal.side===-p.side||
+          if(p.side*(px-p.stop)<=0||clock()-p.openedAt>=4*60*MIN||signal.side===-p.side||signal.learnedExit||
              (p.side*(px-p.entry)/p.risk>=.35&&p.side*signal.flow?.spot<-.08&&p.side*signal.flow?.futures<-.10)) {
             q.settlements=await funding(symbol,p.fundingCursor,clock()).catch(()=>null);
           }
@@ -223,7 +226,7 @@ export function createEPDE(store,{read=binancePublic(),clock=Date.now,watch=WATC
         if(result.closed)changed.push(result.closed);
         decisions[symbol]={phase:signal.phase,direction:signal.side>0?'LONG':signal.side<0?'SHORT':null,
           score:signal.score,signalReason:signal.reason,action:!p&&shortOnly&&signal.side>0?'SHORT_ONLY_ACCOUNT':!p&&!mayEnter&&signal.side?'WAIT_FOR_DATA_OR_FUNDING':result.reason,
-          learning,learningContext:context,lifecycle:signal.lifecycle??null,barAt:barAt??null,longScore:signal.longScore??null,shortScore:signal.shortScore??null,kind:signal.kind??null,samples:signal.samples??null,
+          projections:signal.projections??null,ready:signal.ready??null,learning,learningContext:context,lifecycle:signal.lifecycle??null,barAt:barAt??null,longScore:signal.longScore??null,shortScore:signal.shortScore??null,kind:signal.kind??null,samples:signal.samples??null,
           spot:ls?.imbalance??c?.s?.flow??null,futures:lf?.imbalance??c?.f?.flow??null,oiAcceleration:oi?.accel??c?.oi??null,
           rvol:c?.f.rvol??null,book:q?.book??null};
       }
@@ -234,6 +237,7 @@ export function createEPDE(store,{read=binancePublic(),clock=Date.now,watch=WATC
         const peak=Math.max(next.peakEquity,eq), maxDrawdown=Math.max(next.maxDrawdown,peak-eq);
         if(peak!==next.peakEquity||maxDrawdown!==next.maxDrawdown)next={...next,peakEquity:peak,maxDrawdown};
       }
+      if(brainChanged)next={...next,brain};
       if(next!==state) {await store.save(next,changed);state=next;if(changed.some(t=>!t.fundingPending))await refreshLearning();}
       if(captured.length&&store.observe){
         try{await store.observe(bucket,captured);lastRecorded=bucket;}
@@ -250,9 +254,9 @@ export function createEPDE(store,{read=binancePublic(),clock=Date.now,watch=WATC
     const lifecycles=Object.fromEntries(Object.entries(state?.positions??{}).map(([symbol,p])=>{
       const flow=decisions[symbol];return [symbol,flow?.lifecycle??(!Number.isFinite(flow?.spot)||!Number.isFinite(flow?.futures)?'DATA_UNAVAILABLE':p.side*flow.spot<0&&p.side*flow.futures<0?'EXHAUSTION':'EXTENDING')];
     }));
-    return {engine:shortOnly?'EPDE_SHORT':'EPDE',version:stream?2:1,feed:stream?'STREAM_AND_REST':'REST',streams:stream?.status()??null,mode:'PAPER_ONLY',venue:'BINANCE_USDM_AND_SPOT_PUBLIC',
+    return {engine:online?'ADAPTIVE_AI':shortOnly?'EPDE_SHORT':'EPDE',version:stream?2:1,feed:stream?'STREAM_AND_REST':'REST',streams:stream?.status()??null,mode:'PAPER_ONLY',venue:'BINANCE_USDM_AND_SPOT_PUBLIC',
       phase:!state?'STORAGE_UNAVAILABLE':error||!lastSuccess||now-lastSuccess>90_000?'WAITING':'SCANNING',
-      learning:{enabled:adaptive,settledSamples:learningHistory.filter(t=>t.learningContext&&t.fundingPending===false).length,policy:'CHRONOLOGICAL_DEFENSIVE_RISK_V1'},error,lastCheck,lastSuccess,watch,activeSymbols:watch.filter(x=>active.has(x)),freshQuotes:watch.filter(x=>validQuote(quotes[x],now)),decisions,
+      onlineLearning:online?brainSummary(state?.brain??newBrain()):null,learning:{enabled:adaptive,settledSamples:learningHistory.filter(t=>t.learningContext&&t.fundingPending===false).length,policy:'CHRONOLOGICAL_DEFENSIVE_RISK_V1'},error,lastCheck,lastSuccess,watch,activeSymbols:watch.filter(x=>active.has(x)),freshQuotes:watch.filter(x=>validQuote(quotes[x],now)),decisions,
       startingBalance:1000,realizedBalance:state?.cash??null,netPnl:state?state.cash-1000:null,
       equityBeforeUnsettledFunding:state?markEquity(state,quotes,now):null,fundingPending:pending,
       closed:state?.trades??0,wins:state?.wins??0,profitFactor:state?.grossLoss?state.grossProfit/state.grossLoss:null,
