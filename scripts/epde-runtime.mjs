@@ -97,7 +97,8 @@ export function observedRow(symbol,quote,features,observedAt){
 }
 export function createEPDE(store,{read=binancePublic(),clock=Date.now,watch=WATCH,stream=null,oiSampler=null,shortOnly=false,online=false}={}) {
   let state=null,error=null,lastSuccess=null,lastCheck=null,working=false,pending=0;
-  const frames=new Map(), decisions={}, quotes={}, model=new PressureModel(), btcGuard=createBtcReversalGuard();
+  const btcV2Enabled=process.env.EPDE_BTC_GUARD_V2==='1'&&!shortOnly&&!online&&!!stream;
+  const frames=new Map(), decisions={}, quotes={}, model=new PressureModel(), btcGuard=createBtcReversalGuard({version:btcV2Enabled?2:1});
   let learningHistory=[];const adaptive=!!stream&&!shortOnly&&!online&&process.env.EPDE_LEARNING!=='0';
   async function refreshLearning(){if(adaptive&&store.learningHistory)try{learningHistory=await store.learningHistory();}catch(e){learningHistory=[];console.error('[EPDE learning]',e.message);}}
   let active=new Set(), universeAt=0, lastRecorded=-1;
@@ -211,8 +212,11 @@ export function createEPDE(store,{read=binancePublic(),clock=Date.now,watch=WATC
         if(p&&stream)signal.lifecycle=positionLifecycle(p.side,liveFeatures);
         // Basic EPDE only: confirm BTC's adverse 60-second move continuously
         // before closing an existing altcoin position. Never auto-flip.
-        if(p&&stream&&!shortOnly&&!online&&symbol!=='BTCUSDT')
-          signal.btcReversal=btcGuard.observe(symbol,p.side,p.openedAt,btc,f.BTCUSDT?.f.atr,clock());
+        if(p&&stream&&!shortOnly&&!online&&symbol!=='BTCUSDT'){
+          signal.btcReversal=btcGuard.observe(symbol,p.side,p.openedAt,btc,f.BTCUSDT?.f.atr,clock(),
+            {price:lf?.price,atr:c?.f?.atr,ret:lf?.ret,spot:ls?.imbalance,futures:lf?.imbalance});
+          if(btcV2Enabled)signal.protectProfit=true;
+        }
         if(p && validQuote(q,clock())) {
           const px=(p.side>0?q.bid:q.ask)*(1-p.side*SETTINGS.slip);
           // Funding does not gate protective exits. If settlement cannot be read,
