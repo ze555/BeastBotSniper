@@ -19,7 +19,7 @@ test('spot aggressive buy and sell amounts produce signed rolling CVD, with cold
  w.add({a:10,T:now+30_000,p:'100',q:'1',m:true},now+30_000);
  w.add({a:11,T:now+115_000,p:'100',q:'1',m:false},now+115_000);
  w.add({a:12,T:now+115_100,p:'100',q:'1',m:false},now+115_100);
- assert.deepEqual(w.frame(now+120_000),{imbalance:1,previous:-1,delta:200,previousDelta:-100,price:100,ret:0});
+ assert.deepEqual(w.frame(now+120_000),{imbalance:1,previous:-1,delta:200,previousDelta:-100,price:100,ret:0,totals:{since:now,qty:3,notional:300,at:now+115_100}});
 });
 const {PressureModel,marketKind}=await import('./epde-pressure.mjs').catch(e=>e.code==='ERR_MODULE_NOT_FOUND'?{}:Promise.reject(e));
 test('liquidations are classified only when OI and reported prints agree',()=>{
