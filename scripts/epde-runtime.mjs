@@ -85,6 +85,12 @@ export function epdeStore(db,shortOnly=false) {
     async pending(){return (await all(`SELECT payload FROM ${tradesTable} WHERE pending=1 ORDER BY closed_at LIMIT 10`)).map(x=>JSON.parse(x.payload));},
   };
 }
+export function observedRow(symbol,quote,features,observedAt){
+ if(!features||!validQuote(quote,observedAt))return null;
+ const compact=x=>Object.fromEntries(Object.entries(x).map(([k,v])=>[k,
+   Number.isFinite(v)&&Math.abs(v)<1e9?Number(v.toPrecision(9)):v]));
+ return {source:'BINANCE_PUBLIC_EPDE_V2',symbol,at:observedAt,features:compact(features),quote:compact(quote)};
+}
 export function createEPDE(store,{read=binancePublic(),clock=Date.now,watch=WATCH,stream=null,oiSampler=null,shortOnly=false}={}) {
   let state=null,error=null,lastSuccess=null,lastCheck=null,working=false,pending=0;
   const frames=new Map(), decisions={}, quotes={}, model=new PressureModel();
@@ -188,8 +194,10 @@ export function createEPDE(store,{read=binancePublic(),clock=Date.now,watch=WATC
           buyLiq:live.buyLiq,sellLiq:live.sellLiq
         }:null;
         if(features||liveFeatures)completeFrames++;
-        if(stream&&!shortOnly&&liveFeatures&&bucket!==lastRecorded&&validQuote(live.quote,frameAt))
-          captured.push({source:'BINANCE_PUBLIC_EPDE_V2',symbol,at:frameAt,features:liveFeatures,quote:live.quote});
+        if(stream&&!shortOnly&&liveFeatures&&bucket!==lastRecorded){
+          const row=observedRow(symbol,live.quote,liveFeatures,clock());
+          if(row)captured.push(row);
+        }
         const signal=stream?{...model.examine(symbol,liveFeatures),barAt,flow:ls&&lf?{spot:ls.imbalance,futures:lf.imbalance}:null}:
           {...choosePressure(features),barAt,flow:c?{spot:c.s.flow,futures:c.f.flow}:null};
         if(p && validQuote(q,clock())) {

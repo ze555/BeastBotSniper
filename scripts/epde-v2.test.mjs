@@ -71,3 +71,12 @@ test('three Binance feeds are distinct and a disconnected book is invalidated',a
    assert.equal(stream.symbol('BTCUSDT').quote,null);
  }finally{stream.stop();}
 });
+test('archive uses observation time rather than the earlier score bucket for freshness',async()=>{
+ const {observedRow}=await import('./epde-runtime.mjs');
+ assert.equal(typeof observedRow,'function');
+ const q={at:now+4_500,bid:99,ask:100,bidQty:5,askQty:5};
+ const result=observedRow('BTCUSDT',q,{at:now},now+4_600);
+ assert.equal(result.at,now+4_600);
+ assert.equal(result.features.at,now);
+ assert.equal(observedRow('BTCUSDT',q,{at:now},now+30_000),null);
+});
