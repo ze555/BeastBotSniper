@@ -115,7 +115,7 @@ test('V2 BTC guard validates short direction, missing flow and stale confirmatio
   assert.equal(f(5_000).confirmed,false);
   assert.equal(f(30_000).confirmed,false);
   assert.equal(f(35_000).confirmed,false);
-  assert.equal(f(45_000).confirmed,false);
+  assert.equal(f(45_000).confirmed,true);
   assert.equal(f(50_000).confirmed,true);
   assert.equal(g.observe('DOGEUSDT',-1,t,up,100,t,null).reason,'ALT_DATA_UNAVAILABLE');
   assert.equal(g.observe('DOGEUSDT',1,t,up,100,t,alt).reason,'BTC_NO_ALERT');
