@@ -80,3 +80,11 @@ test('archive uses observation time rather than the earlier score bucket for fre
  assert.equal(result.features.at,now);
  assert.equal(observedRow('BTCUSDT',q,{at:now},now+30_000),null);
 });
+test('OI tolerates provider snapshot lag but not a stale or non-monotonic sequence',async()=>{
+ const {oiObservation,oiImpulse}=await import('./epde-sampling.mjs');
+ const old={symbol:'BTCUSDT',time:now-17_000,openInterest:'123'};
+ assert.deepEqual(oiObservation('BTCUSDT',old,now),{t:now-17_000,v:123});
+ assert.equal(oiObservation('BTCUSDT',{...old,time:now-30_000},now),null);
+ assert.ok(oiImpulse([{t:now-110_000,v:100},{t:now-60_000,v:101},{t:now-10_000,v:104}],now).accel>0);
+ assert.equal(oiImpulse([{t:now-110_000,v:100},{t:now-10_000,v:101},{t:now-10_000,v:104}],now),null);
+});
