@@ -85,11 +85,28 @@ export function stepLedger(original,symbol,q,signal,now,{fee,slip}) {
     const weak=signal?.flow&&p.side*signal.flow.spot<-.08&&p.side*signal.flow.futures<-.10;
     const feeCost=(p.entry+px)*p.qty*fee;
     const pnlBeforeFunding=p.side*(px-p.entry)*p.qty-feeCost;
+    const netR=(pnlBeforeFunding-(next.fundingPaid??0))/(p.qty*p.risk);
+    if(signal?.protectProfit&&Number.isFinite(netR))
+      next.peakNetR=Math.max(p.peakNetR??0,netR);
     const protectCrossed=p.side*(px-p.stop)<=0;
-    const reason=protectCrossed?(p.stop===p.initialStop?'STOP':'TRAIL_STOP'):
+    let reason=protectCrossed?(p.stop===p.initialStop?'STOP':'TRAIL_STOP'):
       now-p.openedAt>=4*60*MIN?'TIME_LIMIT':
       signal?.btcReversal?.confirmed?'BTC_REGIME_REVERSAL':
       signal?.learnedExit?'AI_EDGE_DECAY':opposing||(weak&&signal?.barAt>p.openedAt&&r>=.35)?'FLOW_REVERSAL':null;
+    // V2-only fee/funding-aware profit lock; legacy and other ledgers are unchanged.
+    if(!reason&&signal?.protectProfit&&next.peakNetR>=.5&&Number.isFinite(next.peakNetR)){
+      const targetR=next.peakNetR>=1?Math.max(.1,next.peakNetR-.4):.1;
+      // Solve net P&L after both execution fees and accrued funding for the exit price.
+      const lockPx=(p.entry*(p.side+fee)+(next.fundingPaid??0)/p.qty+
+        targetR*p.risk)/(p.side-fee);
+      if(Number.isFinite(lockPx)&&lockPx>0){
+        if(p.side*(px-lockPx)<=0&&next.peakNetR>=1){
+          reason='PROFIT_PROTECTION';
+        }else if(p.side*(px-lockPx)>0){
+          next.stop=p.side>0?Math.max(p.stop,lockPx):Math.min(p.stop,lockPx);
+        }
+      }
+    }
     if(!reason&&(r>=.85||r>.45&&(weak||signal?.lifecycle==='EXHAUSTION'))) {
       const base=p.entry+p.side*(p.entry*2*fee+Math.max(0,next.fundingPaid??0)/p.qty);
       const trail=px-p.side*(signal?.lifecycle==='EXHAUSTION'?.5:.75)*p.risk;
