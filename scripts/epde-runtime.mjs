@@ -87,6 +87,15 @@ export function epdeStore(db,shortOnly=false,online=false,shadow=false) {
     async learningHistory(){return (await all(`SELECT payload FROM ${tradesTable} WHERE pending=0 ORDER BY closed_at DESC LIMIT 1000`)).map(x=>JSON.parse(x.payload));},
     async recent(page=0){return (await all(`SELECT payload FROM ${tradesTable} ORDER BY closed_at DESC,trade_id DESC LIMIT 25 OFFSET ?`,[page*25])).map(x=>JSON.parse(x.payload));},
     async pending(){return (await all(`SELECT payload FROM ${tradesTable} WHERE pending=1 ORDER BY closed_at LIMIT 10`)).map(x=>JSON.parse(x.payload));},
+    async annotateBase(t){
+      if(!shadow)return;
+      const id=t.symbol+':'+t.openedAt;
+      const row=await get(`SELECT payload FROM ${tradesTable} WHERE trade_id=?`,[id]);
+      if(!row)return;
+      const trade=JSON.parse(row.payload);
+      trade.baselinePnl=t.fundingPending?null:t.pnl;trade.baselineReason=t.reason;
+      await run(`UPDATE ${tradesTable} SET payload=? WHERE trade_id=?`,[JSON.stringify(trade),id]);
+    },
   };
 }
 export function observedRow(symbol,quote,features,observedAt){

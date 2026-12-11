@@ -28,7 +28,7 @@ export function marketDecision(p,alt,btc,model,now){
   if(!p||!model||!finite(alt?.price,btc?.price,model.sigma15,model.beta,now)||
      alt.price<=0||btc.price<=0||model.sigma15<=0)return {reason:'DATA_UNAVAILABLE'};
   // For shorts the favorable extremum is the lowest price; for longs highest.
-  const favorable=p.side>0?alt.price>p.extreme:alt.price<p.extreme;
+  const favorable=finite(p.extreme,p.btcAtExtreme,p.extremeAt)&&(p.side>0?alt.price>p.extreme:alt.price<p.extreme);
   if(favorable){p.extreme=alt.price;p.extremeAt=now;p.btcAtExtreme=btc.price;}
   if(!finite(p.extreme,p.extremeAt,p.btcAtExtreme)||p.extreme<=0||p.btcAtExtreme<=0)return {reason:'ANCHOR_UNAVAILABLE'};
   const drawdown=p.side*(p.extreme-alt.price)/p.extreme;
@@ -133,9 +133,9 @@ export function createShadowExit(store,{read,clock=Date.now}={}){
         const decision=chooseExit(p,metrics,unrealized,now,q);
         activeStats[key]={symbol:p.symbol,decision:decision.reason,metrics};
         if(!decision.fraction)continue;
-        // Third or half is a slice of ORIGINAL quantity, never a repeated fraction of remaining.
+        // One-time thirds/halves are of CURRENT remaining quantity; never repeated.
         const portion=decision.fraction===1?p.remainingQty:
-          Math.min(p.remainingQty,p.initialQty*decision.fraction);
+          p.remainingQty*decision.fraction;
         if(!(portion>0))continue;
         const {pre,fees}=feeAndPnL(p,portion,px);
         p.fills.push({qty:portion,at:now,price:px,reason:decision.reason,pnlBeforeFunding:pre,fees});
@@ -144,7 +144,8 @@ export function createShadowExit(store,{read,clock=Date.now}={}){
         if(decision.reason==='SYSTEMIC_PROTECT_THIRD'){
           p.thirdTaken=true;
           // Fee-aware stop, ignores unverified funding, never loosens old stop.
-          const breakeven=p.entry*(1+p.side*(2*FEE+SLIP));
+          const beExecuted=p.entry*(p.side+FEE)/(p.side-FEE);
+          const breakeven=beExecuted/(1-p.side*SLIP);
           p.stop=p.side>0?Math.max(p.stop,breakeven):Math.min(p.stop,breakeven);
         }
         if(decision.reason==='IDIOSYNCRATIC_HALF')p.halfTaken=true;
@@ -186,6 +187,7 @@ export function createShadowExit(store,{read,clock=Date.now}={}){
       if(JSON.stringify(next)!==JSON.stringify(state)||saved.length){
         await store.save(next,[...completed,...saved]);state=next;
       }
+      for(const t of baseClosed)if(store.annotateBase)await store.annotateBase(t);
       lastSuccess=now;
       if(!Object.keys(next.pendingFund??{}).length)error=null;
     }catch(e){error=e.message;}
